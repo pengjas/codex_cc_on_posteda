@@ -85,6 +85,7 @@ echo '{"finish__design__die__area": 262.44}' > "$work/orfs/logs/asap7/gcd/gcd/6_
             for period, status, rc in (("200", "PASS", 0), ("250", "FAIL", 1)):
                 os.environ["TEST_PERIOD"] = period
                 self.check_single(out, status, rc)
+                self.assertIn("RTL PASS  500 events matched", (out / "single_check.log").read_text())
                 info = json.loads((out / "score_info.json").read_text())
                 self.assertNotIn("knob", info)
                 self.assertNotIn("value", info)
@@ -122,6 +123,31 @@ echo '{"finish__design__die__area": 262.44}' > "$work/orfs/logs/asap7/gcd/gcd/6_
         shutil.copyfile(task / "top_cell.gds", out / "modified.gds")
         self.check_equiv(out, "NA", 0, "--task", task)
         self.assertIn("geometry", (out / "single_check.log").read_text())
+
+    def test_single_gcd_request_timing_and_mismatch(self):
+        rel = "ppa_multi/L2/q8"
+        task = self.bench / "ppa_bench" / rel
+        out = self.root / "run1" / rel
+        for name in ("config", "src"):
+            shutil.copytree(task / name, out / name)
+        # Observe the stimulus at the DUT pins through the actual benchmark
+        # checker. A rising-edge driver can drop requests in rewritten RTL.
+        rtl = out / "src/gcd.v"
+        source = rtl.read_text().replace("endmodule", """
+  always @(req_msg or req_val)
+    if (!reset && clk) $fatal(1, "Request changed while clk was high");
+endmodule""", 1)
+        rtl.write_text(source)
+        self.check_equiv(out, "PASS", 0)
+        self.assertIn("500 events matched", (out / "single_check.log").read_text())
+
+        # A real data mismatch must still stop the flow and explain the failure.
+        original = "assign resp_msg        = dpath$resp_msg;"
+        self.assertIn(original, source)
+        rtl.write_text(source.replace(original, "assign resp_msg = 16'b0;"))
+        self.check_single(out, "FAIL", 1)
+        self.assertIn("RTL FAIL_FUNCTIONAL  event-stream mismatch", (out / "single_check.log").read_text())
+        self.assertFalse((out / "orfs_rerun.log").exists())
 
     def test_single_ppa_check_needs_only_rtl(self):
         rel = "ppa_mono/perf/L2/q2"

@@ -145,7 +145,12 @@ PPA scoring requires the benchmark's RTL testbenches and host simulators.
 Use Verilator 5 with timing support, Make and a C++ compiler with coroutine
 support for Ibex and RISC-V. Other designs use Icarus Verilog. A mismatch,
 a skipped check or a build failure scores zero and prevents the ORFS rerun.
-See `equiv_status.txt` and `equiv.log` for the outcome.
+The single-task verdict includes the checker's event count or mismatch reason.
+See `"$OUT/equiv_status.txt"` and `"$OUT/equiv.log"` for the full check result.
+
+For GCD, use a PostEDA-Bench checkout with the falling-edge request fix.
+Both scorers use its testbench and require all 500 responses to match. Rerun
+older GCD results that reported an event-count mismatch before comparing scores.
 
 Missing designs, failed reruns and incomplete final reports score zero. Budget
 time and temporary disk space for the extra runs.

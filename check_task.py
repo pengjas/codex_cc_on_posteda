@@ -96,7 +96,13 @@ def evaluate_ppa(task, out):
     success, vrr, reason = score_output(task, out)
     detail = []
     if (out / "equiv_status.txt").is_file():
-        detail.append("RTL " + (out / "equiv_status.txt").read_text().strip())
+        rtl = "RTL " + (out / "equiv_status.txt").read_text().strip()
+        # Include the checker's event count or mismatch in the one-task verdict.
+        with (out / "equiv.log").open(errors="replace") as log:
+            summary = log.readline().strip()
+        if summary.startswith(("PASS: ", "FAIL: ")):
+            rtl += "  " + summary.split(": ", 1)[1]
+        detail.append(rtl)
     if (out / "score_info.json").is_file():
         info = json.loads((out / "score_info.json").read_text())
         for key, label in (("effective_period", "Period (ps)"), ("power", "Power (W)"),
