@@ -49,6 +49,52 @@ from any ORFS checkout that has the commit:
 
     ORFS_DIR=<OpenROAD-flow-scripts checkout> ./build_orfs_image.sh
 
+## Run a queue of tasks
+
+Sign in to your CLI, then choose one command below from the repository root.
+Each task starts a fresh session in its own directory with the task prompt
+and a separate output folder. Both runners skip nonempty task folders.
+
+### Interactive Codex or Claude Code
+
+```bash
+AGENT=codex  # or claude
+RUN="$(dirname "$PWD")/codex_cc_results/$AGENT/interactive/run1"
+python3 "$PWD/run_interactive.py" "$AGENT" "$RUN"
+```
+
+Work in the terminal as usual. Type `/exit` to save the trajectory and
+open the next task. Press **Ctrl+C** during the two-second pause to stop.
+Repeat the command to continue. A client error stops the queue.
+
+The runner uses the installed recorder or the bundled copy if needed.
+Approve the output directory and trust the recording hook if prompted.
+In Codex, use `/hooks` to review `posteda-record --save`.
+
+### Unattended Codex
+
+```bash
+RUN="$(dirname "$PWD")/codex_cc_results/codex/astra_6_3_xhigh/run1"
+python3 "$PWD/run_codex.py" "$RUN" --model gpt-6.3-astra --effort xhigh
+```
+
+This runs `codex exec` with automatic approval review and records JSONL
+events, a readable log, stderr and session status without a hook. Missing
+outputs mark a task incomplete. A CLI failure stops the batch.
+
+### Options for either runner
+
+- Append `--dry-run` to preview or `--limit 1` for one session.
+- Select a suite, group, level or task with `--only drc`, `--only ppa` or
+  `--only ppa_multi/L2/q8`.
+- Omit `--model` and `--effort` to use your interactive CLI defaults.
+  For Codex, append `--model gpt-6.3-astra --effort xhigh` to select them explicitly.
+- If Codex needs unrestricted Docker access, append `--ppa-full-access`
+  **only on an isolated machine**. This disables the sandbox for PPA
+  sessions. DRC permissions stay unchanged.
+
+Use a new run directory to retry a nonempty task. Run scoring separately.
+
 ## Running a session with automatic recording
 
 **One-time setup.** Sign in to Codex or Claude Code. From the repository
@@ -170,9 +216,10 @@ Scoring writes per-task metrics and status files into each output folder.
 The DRC and PPA summaries are saved in `"$RESULTS_DIR/final_summary_report.log"`
 and `"$RESULTS_DIR/ppa_summary.txt"` respectively.
 
-From the repository root, run `python3 -B -m unittest -v test_recording` to
-check log generation using local sample transcripts. It does not contact
-either model. Run `python3 -B -m unittest -v test_scoring` to check how scoring
+From the repository root, run
+`python3 -B -m unittest -v test_recording test_run_codex test_run_interactive`
+to check recording and session handoff with local stand-ins for both CLIs.
+Run `python3 -B -m unittest -v test_scoring` to check how scoring
 handles stale reports and failed reruns. The scoring tests use KLayout,
 the benchmark and its RTL checker. They simulate the ORFS run, so Docker is
 optional for these tests.
