@@ -11,7 +11,7 @@ output folder counts as a failure.
 
 For each output:
   1. RTL check: eval/equiv/check_equiv.sh compares the output's src/ with the task's.
-     A functional mismatch fails the task.
+     Only a completed, passing RTL check permits the flow to run.
   2. Run ORFS finish in a fresh Docker workspace. Collect metrics from its
      reports/6_finish.rpt and logs/6_report.json
      (eval/ppa_metric_collection.py), against the targets in the task's info.json.
@@ -102,15 +102,24 @@ def score_snapshot(task, out, tmp):
     # Select the benchmark's testbench, even if the submitted config changed.
     name = mk_var(original.read_text(), "DESIGN_NAME")
     check = BENCH / "eval" / "equiv" / "check_equiv.sh"
-    equiv = "SKIP"
-    if (task / "src").is_dir() and name and check.is_file():
-        with open(out / "equiv.log", "w") as log:
+    equiv = "FAIL_INFRA"
+    with open(out / "equiv.log", "w+") as log:
+        if name and check.is_file():
             rc = subprocess.run(["bash", str(check), str(task / "src"), str(work / "src"), name],
                                 cwd=tmp, stdout=log, stderr=subprocess.STDOUT).returncode
-        equiv = {0: "PASS", 1: "FAIL_FUNCTIONAL"}.get(rc, "FAIL_INFRA")
+            # Older benchmark versions also returned zero when skipping a design.
+            log.seek(0)
+            if rc == 0 and any(line.startswith("PASS:") for line in log):
+                equiv = "PASS"
+            elif rc == 1:
+                equiv = "FAIL_FUNCTIONAL"
+        else:
+            print("Missing DESIGN_NAME or RTL checker", file=log)
     (out / "equiv_status.txt").write_text(equiv + "\n")
     if equiv == "FAIL_FUNCTIONAL":
         return 0, 0.0, "fail (functional equivalence)"
+    if equiv != "PASS":
+        return 0, 0.0, "fail (RTL verification unavailable)"
 
     with open(out / "orfs_rerun.log", "w") as log:
         if run_flow(work, mk, design, log) != 0:

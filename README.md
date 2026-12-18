@@ -88,6 +88,12 @@ the verification, even for an attempt that already has a score.
   `orfs_rerun.log` in the output folder. The benchmark metric and scoring scripts
   use the original targets. PPA runs are sequential and require Docker access.
 
+PPA scoring requires the benchmark's RTL testbenches and host simulators.
+Use Verilator 5 with timing support, Make and a C++ compiler with coroutine
+support for Ibex and RISC-V. Other designs use Icarus Verilog. A mismatch,
+a skipped check or a build failure scores zero and prevents the ORFS rerun.
+See `equiv_status.txt` and `equiv.log` for the outcome.
+
 Missing designs, failed reruns and incomplete final reports score zero. Budget
 time and temporary disk space for the extra runs. To score all tasks or selected
 groups and levels, run the corresponding command.

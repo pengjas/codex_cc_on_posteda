@@ -63,6 +63,32 @@ class FinalDesignTests(unittest.TestCase):
                 info = json.loads((out / "score_info.json").read_text())
                 self.assertEqual(info["final_effective_period"], period)
 
+    def test_ppa_requires_completed_rtl_check(self):
+        task = self.bench / "ppa_bench/ppa_mono/perf/L2/q2"
+        out = self.root / "out"
+        for name in ("config", "src"):
+            shutil.copytree(task / name, out / name)
+        # The original task selects the UART testbench even after a config edit.
+        mk = next((out / "config").glob("*.mk"))
+        mk.write_text(mk.read_text().replace("uart", "gcd"))
+        tx = out / "src/uart_tx.v"
+        tx.write_text(tx.read_text().replace("assign txd = txd_reg;", "assign txd = 1;"))
+        with patch.object(score_ppa, "run_flow") as flow:
+            for status in ("FAIL_FUNCTIONAL", "FAIL_INFRA"):
+                with self.subTest(status=status):
+                    if status == "FAIL_INFRA":
+                        tx.write_text("invalid Verilog")
+                    self.assertEqual(score_ppa.score_output(task, out)[:2], (0, 0.0))
+                    self.assertEqual((out / "equiv_status.txt").read_text().strip(), status)
+            # Older checkers signalled a skip with a successful exit code.
+            fake = self.root / "eval/equiv/check_equiv.sh"
+            fake.parent.mkdir(parents=True)
+            fake.write_text("echo 'SKIP: no TB'\n")
+            with patch.object(score_ppa, "BENCH", self.root):
+                self.assertEqual(score_ppa.score_output(task, out)[:2], (0, 0.0))
+                self.assertEqual((out / "equiv_status.txt").read_text().strip(), "FAIL_INFRA")
+            flow.assert_not_called()
+
     def test_ppa_uses_only_fresh_reports(self):
         task = self.bench / "ppa_bench/ppa_mono/perf/L1/q1"
         out = self.root
