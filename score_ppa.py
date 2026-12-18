@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Rerun ORFS on submitted designs and score the fresh reports with PostEDA-Bench.
+
+    python3 score_ppa.py RESULTS_DIR [TASK_GROUP ...]
+
+RESULTS_DIR holds run1/, run2/, ... and each run holds one output folder per task,
+at the task's path under tasks/ppa, e.g. RESULTS_DIR/run1/ppa_mono/perf/L1/q1/ with
+config/ and src/. Submitted reports and logs are ignored. The default groups are
+ppa_multi, ppa_mono/area, ppa_mono/power and ppa_mono/perf. A task without an
+output folder counts as a failure.
+
+For each output:
+  1. RTL check: eval/equiv/check_equiv.sh compares the output's src/ with the task's.
+     A functional mismatch fails the task.
+  2. Run ORFS finish in a fresh Docker workspace. Collect metrics from its
+     reports/6_finish.rpt and logs/6_report.json
+     (eval/ppa_metric_collection.py), against the targets in the task's info.json.
+  3. Success and VRR (eval/ppa_score.py).
+
+Writes orfs_rerun.log, verified_6_finish.rpt, verified_6_report.json,
+status.txt, success.txt, vrr.txt, equiv_status.txt, equiv.log, verifier.log
+and score_info.json into each output folder, and RESULTS_DIR/ppa_summary.txt with
+SR and VRR (mean +/- population std across runs) per level, task group and overall.
+Set POSTEDA_BENCH to the benchmark checkout (default: posteda-bench two folders up).
+"""
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from build_tasks import mk_var
+
+HERE = Path(__file__).resolve().parent
+BENCH = Path(os.environ.get("POSTEDA_BENCH", HERE.parents[1] / "posteda-bench")).resolve()
+IMAGE = "posteda-bench/orfs:e19b7a517"
+DEFAULT_GROUPS = ["ppa_multi", "ppa_mono/area", "ppa_mono/power", "ppa_mono/perf"]
+
+
+def natural(p):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", str(p))]
+
+
+def run_flow(work, mk, design, log):
+    """Mirror the prompt. Only the empty flow output directory is writable."""
+    for parent, target in (("asap7", "config"), ("src", "src")):
+        folder = work / "designs" / parent
+        folder.mkdir(parents=True)
+        (folder / design).symlink_to("../../" + target)
+    (work / "orfs").mkdir()
+    return subprocess.run([
+        "docker", "run", "--rm", "--pull=never", "--network=none",
+        "-u", f"{os.getuid()}:{os.getgid()}",
+        "-v", f"{work}:/work:ro", "-v", f"{work}/orfs:/work/orfs",
+        IMAGE, "bash", "-c",
+        'source /OpenROAD-flow-scripts/env.sh >/dev/null && '
+        'cd /OpenROAD-flow-scripts/flow && '
+        'make DESIGN_CONFIG="/work/config/$1" DESIGN_HOME=/work/designs WORK_HOME=/work/orfs finish',
+        "score_ppa", mk.name,
+    ], stdout=log, stderr=subprocess.STDOUT).returncode
+
+
+def score_output(task, out):
+    """Score one snapshot of config/ and src/. Never reuse an earlier flow."""
+    for name in ("verified_6_finish.rpt", "verified_6_report.json", "score_info.json",
+                 "verifier.log", "equiv.log", "orfs_rerun.log", "equiv_status.txt"):
+        (out / name).unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix="score_ppa_") as tmp:
+        try:
+            return score_snapshot(task, out, Path(tmp).resolve())
+        except (OSError, ValueError) as exc:
+            return 0, 0.0, f"fail (verification error: {exc})"
+
+
+def score_snapshot(task, out, tmp):
+    work = tmp / "work"
+    for name in ("config", "src"):
+        src = out / name
+        if not src.is_dir() or not any(src.iterdir()):
+            return 0, 0.0, f"fail (missing or empty {name})"
+        if src.is_symlink() or any(p.is_symlink() for p in src.rglob("*")):
+            return 0, 0.0, f"fail (symlink in {name})"
+        shutil.copytree(src, work / name)
+
+    # Prefer the original entry point if the agent added include files.
+    original = next((task / "config").glob("*.mk"))
+    mk = work / "config" / original.name
+    if not mk.is_file():
+        candidates = list((work / "config").glob("*.mk"))
+        if len(candidates) != 1:
+            return 0, 0.0, "fail (missing or ambiguous configuration)"
+        mk = candidates[0]
+    text = mk.read_text()
+    design = mk_var(text, "DESIGN_NICKNAME") or mk_var(text, "DESIGN_NAME")
+    variant = mk_var(text, "FLOW_VARIANT") or "base"
+    if not all(v and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", v) for v in (design, variant)):
+        return 0, 0.0, "fail (invalid design or variant)"
+
+    # Select the benchmark's testbench, even if the submitted config changed.
+    name = mk_var(original.read_text(), "DESIGN_NAME")
+    check = BENCH / "eval" / "equiv" / "check_equiv.sh"
+    equiv = "SKIP"
+    if (task / "src").is_dir() and name and check.is_file():
+        with open(out / "equiv.log", "w") as log:
+            rc = subprocess.run(["bash", str(check), str(task / "src"), str(work / "src"), name],
+                                cwd=tmp, stdout=log, stderr=subprocess.STDOUT).returncode
+        equiv = {0: "PASS", 1: "FAIL_FUNCTIONAL"}.get(rc, "FAIL_INFRA")
+    (out / "equiv_status.txt").write_text(equiv + "\n")
+    if equiv == "FAIL_FUNCTIONAL":
+        return 0, 0.0, "fail (functional equivalence)"
+
+    with open(out / "orfs_rerun.log", "w") as log:
+        if run_flow(work, mk, design, log) != 0:
+            return 0, 0.0, "fail (ORFS rerun failed)"
+    for kind, file in (("reports", "6_finish.rpt"), ("logs", "6_report.json")):
+        fresh = work / "orfs" / kind / "asap7" / design / variant / file
+        if not fresh.is_file() or not fresh.stat().st_size or fresh.resolve() != fresh:
+            return 0, 0.0, f"fail (missing or invalid rerun {file})"
+        (tmp / kind).mkdir()
+        shutil.copyfile(fresh, tmp / kind / file)
+        shutil.copyfile(fresh, out / ("verified_" + file))
+
+    shutil.copyfile(task / "info.json", tmp / "info.json")
+    with open(out / "verifier.log", "w") as log:
+        collect = subprocess.run([sys.executable, str(BENCH / "eval" / "ppa_metric_collection.py")],
+                                 cwd=tmp, stdout=log, stderr=subprocess.STDOUT)
+        if collect.returncode:
+            return 0, 0.0, "fail (metric collection failed)"
+        shutil.copyfile(tmp / "info.json", out / "score_info.json")
+        res = subprocess.run([sys.executable, str(BENCH / "eval" / "ppa_score.py"), str(tmp / "info.json")],
+                             cwd=tmp, stdout=subprocess.PIPE, stderr=log, text=True)
+    if res.returncode:
+        return 0, 0.0, "fail (metric scoring failed)"
+    success, vrr = res.stdout.split()
+    return int(success), float(vrr), "success" if success == "1" else "fail (targets not met)"
+
+
+def mean_std(values):
+    if not values:
+        return 0.0, 0.0
+    m = sum(values) / len(values)
+    return m, math.sqrt(sum((v - m) ** 2 for v in values) / len(values))
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        sys.exit(__doc__)
+    res = Path(args[0]).resolve()
+    groups = args[1:] or DEFAULT_GROUPS
+    bench_root = BENCH / "benchmark" / "ppa_bench"
+    if not bench_root.is_dir():
+        sys.exit(f"No PostEDA-Bench checkout at {BENCH} (set POSTEDA_BENCH)")
+    runs = []
+    while (res / f"run{len(runs) + 1}").is_dir():
+        runs.append(res / f"run{len(runs) + 1}")
+    if not runs:
+        sys.exit(f"No run1/ folder in {res}")
+
+    tasks = []   # (group, level, relative path)
+    for g in groups:
+        for t in sorted((p for p in (bench_root / g).rglob("q*") if (p / "info.json").is_file()), key=natural):
+            rel = t.relative_to(bench_root)
+            tasks.append((g, str(rel.parent), rel))
+    if not tasks:
+        sys.exit(f"No tasks in groups {groups}")
+
+    results = {}   # (run index, rel) -> (success, vrr)
+    lines = []
+    for i, run in enumerate(runs, 1):
+        for g, level, rel in tasks:
+            out = run / rel
+            if out.is_dir():
+                print(f"Verifying run{i}  {rel}", flush=True)
+                success, vrr, status = score_output(bench_root / rel, out)
+                (out / "success.txt").write_text(f"{success}\n")
+                (out / "vrr.txt").write_text(f"{vrr}\n")
+                (out / "status.txt").write_text(f"{rel}/run{i}: {status}\n")
+            else:
+                success, vrr, status = 0, 0.0, "fail (no output folder)"
+            results[(i, rel)] = (success, vrr)
+            lines.append(f"run{i}  {rel}: {status} (vrr {vrr:.4f})")
+            print(lines[-1], flush=True)
+
+    def stats(select):
+        sr, vrr = [], []
+        for i in range(1, len(runs) + 1):
+            vals = [results[(i, rel)] for g, level, rel in tasks if select(g, level)]
+            sr.append(sum(s for s, _ in vals) / len(vals))
+            vrr.append(sum(v for _, v in vals) / len(vals))
+        (srm, srs), (vm, vs) = mean_std(sr), mean_std(vrr)
+        n = sum(1 for g, level, _ in tasks if select(g, level))
+        return f"SR {srm:.4f} +/- {srs:.4f}   VRR {vm:.4f} +/- {vs:.4f}   ({n} tasks)"
+
+    summary = [f"PPA results in {res}: {len(runs)} run(s), {len(tasks)} tasks per run", ""]
+    summary.append("Per level:")
+    for level in sorted({level for _, level, _ in tasks}, key=natural):
+        summary.append(f"  {level:22s} {stats(lambda g, l, level=level: l == level)}")
+    summary.append("Per task group:")
+    for g in groups:
+        summary.append(f"  {g:22s} {stats(lambda gg, l, g=g: gg == g)}")
+    summary.append(f"  {'overall':22s} {stats(lambda g, l: True)}")
+    summary += ["", "Attempts:"] + ["  " + l for l in lines]
+    (res / "ppa_summary.txt").write_text("\n".join(summary) + "\n")
+    print("\n" + "\n".join(summary[:summary.index("Attempts:") - 1]))
+    print(f"\nSummary: {res / 'ppa_summary.txt'}")
+
+
+if __name__ == "__main__":
+    main()

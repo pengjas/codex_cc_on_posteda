@@ -1,0 +1,5 @@
+# Built by build_tasks.py from a PostEDA-Bench checkout
+/tasks/
+# Agent outputs and their scores
+/runs/
+__pycache__/
