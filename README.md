@@ -8,7 +8,8 @@ tools.
 
 ## Tasks
 
-`tasks/` is built from a PostEDA-Bench checkout and is not kept in git:
+This checkout includes the task inputs. You can rebuild them from PostEDA-Bench
+with the following commands.
 
     python3 build_tasks.py                 # uses $POSTEDA_BENCH, else ../../posteda-bench
     python3 build_tasks.py --only drc      # or only the DRC (or PPA) tasks
@@ -50,16 +51,29 @@ from any ORFS checkout that has the commit:
 
 ## Running a session
 
-Start Claude Code or Codex in a task folder and tell it:
+Prepare one run from the repository root. Use a new run number for each
+attempt. Repeating the command creates any missing directories and leaves
+existing results untouched.
+
+```bash
+RESULTS_DIR=/data/results/codex/model
+python3 "$PWD/create_output_dirs.py" "$RESULTS_DIR/run1"
+```
+
+By default the script prepares all 70 DRC and 75 PPA task directories.
+Use `--only drc` or `--only ppa` to prepare just one set. Each task group
+goes directly under the supplied run directory. Here are two example
+output directories.
+
+```text
+/data/results/codex/model/run1/drc_essential/L1/q1
+/data/results/codex/model/run1/ppa_mono/perf/L1/q1
+```
+
+Start Claude Code or Codex in the corresponding input task folder. Give it
+the full path to that task's output directory in your instruction.
 
     read the prompt.txt and output directory is <output dir>
-
-Put each output folder at the task's path in a results tree, so it can be scored:
-
-    runs/<agent>/drc/run1/drc_essential/L1/q1      for tasks/drc/drc_essential/L1/q1
-    runs/<agent>/ppa/run1/ppa_mono/perf/L1/q1      for tasks/ppa/ppa_mono/perf/L1/q1
-
-Start with a fresh output folder each time. `runs/` is not kept in git.
 
 The output folder is outside the task folder, so the agent needs write access to it:
 
@@ -95,15 +109,19 @@ a skipped check or a build failure scores zero and prevents the ORFS rerun.
 See `equiv_status.txt` and `equiv.log` for the outcome.
 
 Missing designs, failed reruns and incomplete final reports score zero. Budget
-time and temporary disk space for the extra runs. To score all tasks or selected
-groups and levels, run the corresponding command.
+time and temporary disk space for the extra runs.
 
-    ./score_drc.sh runs/<agent>/drc [TASK_GROUP ...]     # eval_drc_sr.sh --rescore
-    python3 score_ppa.py runs/<agent>/ppa [TASK_GROUP ...]
+Pass the parent of the run directories to both scorers. For the example
+above, run these commands from the repository root.
+
+```bash
+"$PWD/score_drc.sh" "$RESULTS_DIR"
+python3 "$PWD/score_ppa.py" "$RESULTS_DIR"
+```
 
 Both take `run1/`, `run2/`, ... and report SR (and ERR or VRR) as mean +/- std
-across runs. A task with no output folder counts as a failure, so pass the task
-groups you ran. Scoring writes its files (`status.txt`, `success.txt`, ...) into
+across runs. A task with no output folder counts as a failure. To score a
+subset, append the group or level names after the results directory. Scoring writes its files (`status.txt`, `success.txt`, ...) into
 each output folder; `score_drc.sh` writes `final_summary_report.log` and
 `score_ppa.py` writes `ppa_summary.txt` in the results folder.
 
