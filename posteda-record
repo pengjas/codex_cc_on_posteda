@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Launch an interactive agent and save its JSONL and readable log on normal exit."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import sys
+import tempfile
+
+
+def display(value):
+    """Show multiline commands, patches and command output without JSON escaping."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(display(item) for item in value)
+    if isinstance(value, dict):
+        if value.get("type") in ("text", "input_text", "output_text"):
+            return value.get("text", "")
+        if value.get("type") in ("image", "input_image", "document"):
+            return "[attachment omitted]"
+        return "\n".join(f"{k}: {display(v)}" for k, v in value.items())
+    return json.dumps(value, ensure_ascii=False)
+
+
+def entries(event):
+    """Use each client's message stream, skipping duplicate UI events and API metadata."""
+    kind = event.get("type")
+    if kind == "response_item":  # Codex
+        item = event["payload"]
+        typ = item.get("type")
+        call = item.get("call_id", "")
+        if typ == "message" and item.get("role") in ("user", "assistant"):
+            text = display(item["content"])
+            if not text.startswith("<environment_context>"):
+                yield item["role"].upper(), text
+        elif typ in ("function_call", "custom_tool_call"):
+            args = item.get("arguments", item.get("input", ""))
+            if typ == "function_call" and isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    pass  # Some tools take free-form code.
+            yield f"TOOL {item['name']} {call}", args
+        elif typ in ("function_call_output", "custom_tool_call_output"):
+            yield f"RESULT {call}", item["output"]
+        elif typ == "web_search_call":
+            yield "WEB SEARCH", item.get("action", {})
+    elif kind in ("user", "assistant"):  # Claude Code
+        content = event["message"]["content"]
+        if isinstance(content, str):
+            yield kind.upper(), content
+            return
+        for block in content:
+            typ = block["type"]
+            if typ == "text":
+                yield kind.upper(), block["text"]
+            elif typ in ("tool_use", "server_tool_use"):
+                yield f"TOOL {block['name']} {block.get('id', '')}", block.get("input", {})
+            elif typ == "tool_result" or typ.endswith("_tool_result"):
+                label = "ERROR" if block.get("is_error") else "RESULT"
+                yield f"{label} {block.get('tool_use_id', '')}", block.get("content", "")
+
+
+def render(source, log):
+    # Read one record at a time. An incomplete final line should not lose earlier actions.
+    for number, line in enumerate(source, 1):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+            for label, data in entries(event):
+                body = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", display(data))
+                print(f"[{event.get('timestamp', '')}] {label.rstrip()}", file=log)
+                print(body.rstrip(), end="\n\n", file=log)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            print(f"[Could not read transcript line {number}]\n", file=log)
+
+
+def save_session():
+    path = json.load(sys.stdin).get("transcript_path")
+    if not path or not Path(path).is_file() or not Path(path).stat().st_size:
+        sys.exit("posteda-record could not find a nonempty session transcript")
+    out = Path(os.environ["POSTEDA_RECORD_DIR"])
+    os.umask(0o077)
+    # The transcript basename includes the session ID. Publish only complete files.
+    with tempfile.TemporaryDirectory(dir=out) as stage:
+        raw = Path(stage) / ("trajectory-" + Path(path).name)
+        log = raw.with_suffix(".log")
+        shutil.copyfile(path, raw)
+        saved = raw.replace(out / raw.name)
+        with saved.open("rb") as source, log.open("w", encoding="utf-8", errors="replace") as dest:
+            render(source, dest)
+        log.replace(out / log.name)
+
+
+def launch():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("agent", choices=("codex", "claude"))
+    parser.add_argument("output", type=Path, help="Output directory for this task")
+    parser.add_argument("options", nargs=argparse.REMAINDER, help="Additional agent options")
+    args = parser.parse_args()
+    out = args.output.expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    os.environ["POSTEDA_RECORD_DIR"] = str(out)
+    command = shlex.join([str(Path(__file__).resolve()), "--save"])
+    if args.agent == "codex":
+        hook = 'hooks.SessionEnd=[{hooks=[{type="command",command=' + json.dumps(command) + ',timeout=15}]}]'
+        options = ["--no-daemon", "-c", hook]
+    else:
+        hook = {"type": "command", "command": command, "timeout": 15}
+        options = ["--settings", json.dumps({"hooks": {"SessionEnd": [{"hooks": [hook]}]}})]
+    print(f"Recording JSONL and text logs on normal exit under {out}", file=sys.stderr)
+    os.execvp(args.agent, [args.agent, *options, "--add-dir", str(out), *args.options])
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["--save"]:
+            save_session()
+        else:
+            launch()
+    except (OSError, ValueError) as exc:
+        sys.exit(f"posteda-record failed: {exc}")

@@ -49,41 +49,130 @@ from any ORFS checkout that has the commit:
 
     ORFS_DIR=<OpenROAD-flow-scripts checkout> ./build_orfs_image.sh
 
-## Running a session
+## Running a session with automatic recording
 
-Prepare one run from the repository root. Use a new run number for each
-attempt. Repeating the command creates any missing directories and leaves
-existing results untouched.
+The `posteda-record` launcher starts an interactive Codex or Claude Code session
+and saves a readable activity log and the original transcript when you exit.
+You need Python 3.8 or newer and either `codex` or `claude` on your `PATH`.
+Sign in to the CLI first. The examples run the launcher from the checkout
+without changing your global agent settings.
+
+### 1. Choose an agent and a run
+
+Start Bash in the repository root. Run the following commands in the same
+shell. For Claude Code, change `AGENT=codex` to `AGENT=claude` and set
+`MODEL_LABEL` to a label for your Claude model. The label only names the
+results directory. Choose the actual model and effort in the CLI.
 
 ```bash
-RESULTS_DIR=/data/results/codex/model
-python3 "$PWD/create_output_dirs.py" "$RESULTS_DIR/run1"
+REPO="$(pwd -P)"
+AGENT=codex
+MODEL_LABEL=astra_6_3_xhigh
+RESULTS_DIR="$(dirname "$REPO")/codex_cc_results/$AGENT/$MODEL_LABEL"
+RUN="$RESULTS_DIR/run1"
 ```
 
-By default the script prepares all 70 DRC and 75 PPA task directories.
-Use `--only drc` or `--only ppa` to prepare just one set. Each task group
-goes directly under the supplied run directory. Here are two example
-output directories.
+Use a fresh run number for each independent attempt, starting with `run1`
+and continuing with `run2`, `run3` and so on. The launcher creates the task's
+output directory automatically. To prepare all 70 DRC and 75 PPA directories
+in advance, run the optional command below. Use `--only drc` or `--only ppa`
+to prepare just one set. Repeating it preserves existing results.
 
-```text
-/data/results/codex/model/run1/drc_essential/L1/q1
-/data/results/codex/model/run1/ppa_mono/perf/L1/q1
+```bash
+python3 "$REPO/create_output_dirs.py" "$RUN"
 ```
 
-Start Claude Code or Codex in the corresponding input task folder. Give it
-the full path to that task's output directory in your instruction.
+### 2. Select one task
 
-    read the prompt.txt and output directory is <output dir>
+Choose **one** block. The input path includes the task type. The output
+path starts with the task group directly under the run directory, as
+required by the scorers.
 
-The output folder is outside the task folder, so the agent needs write access to it:
+**DRC example** (requires KLayout)
 
-- Claude Code: `claude --add-dir <output dir>` (or approve the writes).
-- Codex: `codex --add-dir <output dir>`. Codex's sandbox blocks the Docker socket,
-  so PPA tasks need `codex --sandbox danger-full-access` (or
-  `--dangerously-bypass-approvals-and-sandbox`).
+```bash
+TASK="$REPO/tasks/drc/drc_essential/L1/q1"
+OUT="$RUN/drc_essential/L1/q1"
+```
 
-The rules are instructions, not enforcement. Both agents can still read files
-outside the task folder, so check a session's transcript if a result looks too good.
+**PPA example** (requires Docker access and the ORFS image described above)
+
+```bash
+TASK="$REPO/tasks/ppa/ppa_mono/perf/L1/q1"
+OUT="$RUN/ppa_mono/perf/L1/q1"
+```
+
+### 3. Start the agent and give it the task
+
+Run this command and copy the instruction it prints. It includes the
+absolute paths for the selected task and its output directory.
+
+```bash
+printf 'Read %s and solve the task. Write all outputs to %s.\n' "$TASK/prompt.txt" "$OUT"
+```
+
+Start the agent in the task directory and paste the instruction into the
+interactive session.
+
+```bash
+(cd "$TASK" && "$REPO/posteda-record" "$AGENT" "$OUT")
+```
+
+The launcher passes `--add-dir` automatically to grant directory access.
+The instruction tells the agent where to save its work. Put any additional
+CLI options after `"$OUT"`. For PPA, the agent also needs access to Docker.
+
+**Review the recorder's `SessionEnd` hook before starting the task.** If
+Codex requests review, open `/hooks` and trust the entry that runs
+`posteda-record --save`. Approve access to the selected output directory
+if Claude Code prompts you.
+
+To use the short command from any task directory, optionally install the
+launcher once. Make sure `"$HOME/.local/bin"` is on your `PATH`.
+
+```bash
+install -Dm700 "$REPO/posteda-record" "$HOME/.local/bin/posteda-record"
+```
+
+Then run `posteda-record codex "$OUT"` or `posteda-record claude "$OUT"`
+from inside the task directory.
+
+### 4. Exit and inspect the log
+
+Type `/exit` in the agent once the task finishes. The recorder writes both
+files into `"$OUT"` automatically. No manual conversion is needed.
+
+| Filename pattern | Contents |
+|---|---|
+| `"$OUT"/trajectory-*.log` | Plain text with timestamps, prompts, replies, tool calls, recorded edits, command output and errors |
+| `"$OUT"/trajectory-*.jsonl` | Original transcript from the CLI, including metadata omitted from the readable log |
+
+Open the log in a text editor or read it in the terminal after the CLI exits.
+
+```bash
+less "$OUT"/trajectory-*.log
+```
+
+Each new session gets a distinct pair of files. Resuming the same session
+in the same output directory refreshes its pair. Both files are readable
+only by the owner and can contain sensitive tool output. A transcript
+can omit or truncate details. If no logs appear, check that you used the
+launcher, the hook was enabled and trusted, and the CLI saved a transcript.
+A forced shutdown can prevent the exit hook from running.
+
+### Run directly without recording
+
+To skip recording, use the same variables and task instruction, then start
+the CLI directly. Make sure the output directory exists first.
+
+```bash
+mkdir -p "$OUT"
+(cd "$TASK" && "$AGENT" --add-dir "$OUT")
+```
+
+For PPA, check that the agent can reach the Docker socket in its execution
+environment. Granting access to the output directory alone does not grant
+access to Docker.
 
 ## Output and scoring
 
@@ -111,23 +200,27 @@ See `equiv_status.txt` and `equiv.log` for the outcome.
 Missing designs, failed reruns and incomplete final reports score zero. Budget
 time and temporary disk space for the extra runs.
 
-Pass the parent of the run directories to both scorers. For the example
-above, run these commands from the repository root.
+Pass `"$RESULTS_DIR"`, the parent of the numbered runs, to each scorer.
+Use the DRC command for DRC results and the PPA command for PPA results.
 
 ```bash
-"$PWD/score_drc.sh" "$RESULTS_DIR"
-python3 "$PWD/score_ppa.py" "$RESULTS_DIR"
+"$REPO/score_drc.sh" "$RESULTS_DIR"
+python3 "$REPO/score_ppa.py" "$RESULTS_DIR"
 ```
 
 Both take `run1/`, `run2/`, ... and report SR (and ERR or VRR) as mean +/- std
 across runs. A task with no output folder counts as a failure. To score a
-subset, append the group or level names after the results directory. Scoring writes its files (`status.txt`, `success.txt`, ...) into
-each output folder; `score_drc.sh` writes `final_summary_report.log` and
-`score_ppa.py` writes `ppa_summary.txt` in the results folder.
+subset, append the group or level names after the results directory.
+Scoring writes per-task metrics and status files into each output folder.
+The DRC and PPA summaries are saved in `"$RESULTS_DIR/final_summary_report.log"`
+and `"$RESULTS_DIR/ppa_summary.txt"` respectively.
 
-Run `python3 -B -m unittest -v test_scoring` to check how scoring handles stale
-reports and failed reruns. The tests use KLayout, the benchmark and its RTL
-checker. They simulate the ORFS run, so Docker is optional for these tests.
+From the repository root, run `python3 -B -m unittest -v test_recording` to
+check log generation using local sample transcripts. It does not contact
+either model. Run `python3 -B -m unittest -v test_scoring` to check how scoring
+handles stale reports and failed reruns. The scoring tests use KLayout,
+the benchmark and its RTL checker. They simulate the ORFS run, so Docker is
+optional for these tests.
 
 ## Notes
 
