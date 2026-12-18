@@ -23,6 +23,7 @@ and score_info.json into each output folder, and RESULTS_DIR/ppa_summary.txt wit
 SR and VRR (mean +/- population std across runs) per level, task group and overall.
 Set POSTEDA_BENCH to the benchmark checkout (default: posteda-bench two folders up).
 """
+import json
 import math
 import os
 from pathlib import Path
@@ -37,6 +38,8 @@ from build_tasks import mk_var
 HERE = Path(__file__).resolve().parent
 BENCH = Path(os.environ.get("POSTEDA_BENCH", HERE.parents[1] / "posteda-bench")).resolve()
 IMAGE = "posteda-bench/orfs:e19b7a517"
+FUNCTIONAL_FAILURE = "fail (functional equivalence)"
+TARGET_FAILURE = "fail (targets not met)"
 DEFAULT_GROUPS = ["ppa_multi", "ppa_mono/area", "ppa_mono/power", "ppa_mono/perf"]
 
 
@@ -75,15 +78,46 @@ def score_output(task, out):
             return 0, 0.0, f"fail (verification error: {exc})"
 
 
-def score_snapshot(task, out, tmp):
-    work = tmp / "work"
-    for name in ("config", "src"):
+def snapshot_inputs(out, work, names):
+    """Copy the requested submission directories, returning a validation error if any."""
+    for name in names:
         src = out / name
         if not src.is_dir() or not any(src.iterdir()):
-            return 0, 0.0, f"fail (missing or empty {name})"
+            return f"missing or empty {name}"
         if src.is_symlink() or any(p.is_symlink() for p in src.rglob("*")):
-            return 0, 0.0, f"fail (symlink in {name})"
+            return f"symlink in {name}"
         shutil.copytree(src, work / name)
+    return None
+
+
+def check_rtl(task, work, out):
+    """Check the RTL snapshot without starting ORFS or computing PPA metrics."""
+    # Select the benchmark's testbench, even if the submitted config changed.
+    original = next((task / "config").glob("*.mk"), None)
+    name = mk_var(original.read_text(), "DESIGN_NAME") if original else None
+    check = BENCH / "eval" / "equiv" / "check_equiv.sh"
+    equiv = "FAIL_INFRA"
+    with open(out / "equiv.log", "w+") as log:
+        if name and check.is_file():
+            rc = subprocess.run(["bash", str(check), str(task / "src"), str(work / "src"), name],
+                                cwd=work.parent, stdout=log, stderr=subprocess.STDOUT).returncode
+            # Older benchmark versions also returned zero when skipping a design.
+            log.seek(0)
+            if rc == 0 and any(line.startswith("PASS:") for line in log):
+                equiv = "PASS"
+            elif rc == 1:
+                equiv = "FAIL_FUNCTIONAL"
+        else:
+            print("Missing DESIGN_NAME or RTL checker", file=log)
+    (out / "equiv_status.txt").write_text(equiv + "\n")
+    return equiv
+
+
+def score_snapshot(task, out, tmp):
+    work = tmp / "work"
+    error = snapshot_inputs(out, work, ("config", "src"))
+    if error:
+        return 0, 0.0, f"fail ({error})"
 
     # Prefer the original entry point if the agent added include files.
     original = next((task / "config").glob("*.mk"))
@@ -99,25 +133,9 @@ def score_snapshot(task, out, tmp):
     if not all(v and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", v) for v in (design, variant)):
         return 0, 0.0, "fail (invalid design or variant)"
 
-    # Select the benchmark's testbench, even if the submitted config changed.
-    name = mk_var(original.read_text(), "DESIGN_NAME")
-    check = BENCH / "eval" / "equiv" / "check_equiv.sh"
-    equiv = "FAIL_INFRA"
-    with open(out / "equiv.log", "w+") as log:
-        if name and check.is_file():
-            rc = subprocess.run(["bash", str(check), str(task / "src"), str(work / "src"), name],
-                                cwd=tmp, stdout=log, stderr=subprocess.STDOUT).returncode
-            # Older benchmark versions also returned zero when skipping a design.
-            log.seek(0)
-            if rc == 0 and any(line.startswith("PASS:") for line in log):
-                equiv = "PASS"
-            elif rc == 1:
-                equiv = "FAIL_FUNCTIONAL"
-        else:
-            print("Missing DESIGN_NAME or RTL checker", file=log)
-    (out / "equiv_status.txt").write_text(equiv + "\n")
+    equiv = check_rtl(task, work, out)
     if equiv == "FAIL_FUNCTIONAL":
-        return 0, 0.0, "fail (functional equivalence)"
+        return 0, 0.0, FUNCTIONAL_FAILURE
     if equiv != "PASS":
         return 0, 0.0, "fail (RTL verification unavailable)"
 
@@ -132,19 +150,30 @@ def score_snapshot(task, out, tmp):
         shutil.copyfile(fresh, tmp / kind / file)
         shutil.copyfile(fresh, out / ("verified_" + file))
 
-    shutil.copyfile(task / "info.json", tmp / "info.json")
+    # Keep only scoring inputs. Never carry old measurements or solution hints
+    # from the benchmark metadata into the verified result.
+    original_info = json.loads((task / "info.json").read_text())
+    inputs = {k: v for k, v in original_info.items()
+              if k.startswith(("initial_", "init_", "target_")) or k == "effective_period_clock"}
+    (tmp / "info.json").write_text(json.dumps(inputs))
     with open(out / "verifier.log", "w") as log:
         collect = subprocess.run([sys.executable, str(BENCH / "eval" / "ppa_metric_collection.py")],
                                  cwd=tmp, stdout=log, stderr=subprocess.STDOUT)
         if collect.returncode:
             return 0, 0.0, "fail (metric collection failed)"
         shutil.copyfile(tmp / "info.json", out / "score_info.json")
+        measured = json.loads((tmp / "info.json").read_text())
+        for key in ("effective_period", "power", "area"):
+            if inputs.get("target_" + key) is not None:
+                value = measured.get("final_" + key)
+                if not isinstance(value, (int, float)) or not math.isfinite(value):
+                    return 0, 0.0, f"fail (missing or invalid {key} measurement)"
         res = subprocess.run([sys.executable, str(BENCH / "eval" / "ppa_score.py"), str(tmp / "info.json")],
                              cwd=tmp, stdout=subprocess.PIPE, stderr=log, text=True)
     if res.returncode:
         return 0, 0.0, "fail (metric scoring failed)"
     success, vrr = res.stdout.split()
-    return int(success), float(vrr), "success" if success == "1" else "fail (targets not met)"
+    return int(success), float(vrr), "success" if success == "1" else TARGET_FAILURE
 
 
 def mean_std(values):

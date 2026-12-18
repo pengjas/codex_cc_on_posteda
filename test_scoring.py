@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -19,6 +20,123 @@ class FinalDesignTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.bench = score_ppa.BENCH / "benchmark"
+
+    def check_single(self, out, status, rc, *extra):
+        command = [sys.executable, "-B", str(Path(__file__).with_name("check_task.py")), out, *extra]
+        run = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(run.returncode, rc, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.splitlines()[0].split()[-1], status)
+        self.assertEqual((out / "single_check.log").read_text(), run.stdout)
+        self.assertFalse((self.root / "ppa_summary.txt").exists())
+        self.assertFalse((self.root / "final_summary_report.log").exists())
+
+    def check_equiv(self, out, status, rc, *extra):
+        self.check_single(out, status, rc, "--equiv-only", *extra)
+
+    def test_single_drc_scores_the_new_report(self):
+        rel = "drc_essential/L1/q1"
+        task = self.bench / "drc_bench" / rel
+        out = self.root / "run3" / rel
+        out.mkdir(parents=True)
+        report = (task / "6_drc_count.rpt").read_text()
+        clean = re.sub(r"<item>.*?</item>", "", report, flags=re.S)
+        for name in ("report.lyrdb", "verified.lyrdb"):
+            (out / name).write_text(clean)
+        (out / "success.txt").write_text("1\n")
+        (out / "info.json").write_text('{"final_errors_num": 0}')
+        shutil.copyfile(task / "top_cell.gds", out / "modified.gds")
+        self.check_single(out, "FAIL", 1)
+        self.assertIn("Connectivity NA", (out / "single_check.log").read_text())
+        self.assertIn("<item>", (out / "verified.lyrdb").read_text())
+        self.assertEqual((out / "report.lyrdb").read_text(), clean)
+        self.assertEqual(json.loads((out / "info.json").read_text())["final_errors_num"], 1)
+        self.assertEqual((out / "success.txt").read_text(), "0\n")
+        self.assertEqual(float((out / "err.txt").read_text()), 0.0)
+
+        (out / "modified.gds").unlink()
+        self.check_single(out, "ERROR", 2)
+        self.assertFalse((out / "verified.lyrdb").exists())
+        self.assertEqual((out / "success.txt").read_text(), "0\n")
+
+    def test_single_ppa_reruns_even_after_a_pass(self):
+        rel = "ppa_mono/perf/L1/q1"
+        task = self.bench / "ppa_bench" / rel
+        out = self.root / "run2" / rel
+        for name in ("config", "src", "reports", "logs"):
+            shutil.copytree(task / name, out / name)
+        submitted = out / "reports/6_finish.rpt"
+        submitted.write_text("core_clock period_min = 1.0")
+        (out / "info.json").write_text('{"target_effective_period": 9999}')
+        # Stand in only for Docker. Run the real simulator, extractor and scorer.
+        docker = self.root / "docker"
+        docker.write_text("""#!/bin/bash
+set -eu
+for arg in "$@"; do
+    case "$arg" in *:/work:ro) work="${arg%:/work:ro}" ;; esac
+done
+test ! -e "$work/reports" && test ! -e "$work/logs" || exit 1
+test -z "$(ls -A "$work/orfs")"
+mkdir -p "$work/orfs"/{reports,logs}/asap7/gcd/gcd
+echo "core_clock period_min = $TEST_PERIOD" > "$work/orfs/reports/asap7/gcd/gcd/6_finish.rpt"
+echo '{"finish__design__die__area": 262.44}' > "$work/orfs/logs/asap7/gcd/gcd/6_report.json"
+""")
+        docker.chmod(0o700)
+        with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
+            for period, status, rc in (("200", "PASS", 0), ("250", "FAIL", 1)):
+                os.environ["TEST_PERIOD"] = period
+                self.check_single(out, status, rc)
+                info = json.loads((out / "score_info.json").read_text())
+                self.assertNotIn("knob", info)
+                self.assertNotIn("value", info)
+                self.assertEqual(info["target_effective_period"], 225)
+                self.assertEqual(info["final_effective_period"], float(period))
+                self.assertEqual((out / "success.txt").read_text(), f"{1 - rc}\n")
+            self.assertEqual(submitted.read_text(), "core_clock period_min = 1.0")
+            os.environ["TEST_PERIOD"] = "unavailable"
+            self.check_single(out, "ERROR", 2)
+            self.assertEqual((out / "success.txt").read_text(), "0\n")
+            docker.write_text("#!/bin/bash\nexit 1\n")
+            self.check_single(out, "ERROR", 2)
+            self.assertFalse((out / "verified_6_finish.rpt").exists())
+            self.assertFalse((out / "score_info.json").exists())
+            self.assertEqual((out / "success.txt").read_text(), "0\n")
+
+    def test_single_drc_check(self):
+        rel = "drc_reasoning/L1/q1"
+        task = self.bench / "drc_bench" / rel
+        out = self.root / "run2" / rel
+        out.mkdir(parents=True)
+        (out / "success.txt").write_text("old score")
+        self.check_equiv(out, "ERROR", 2)
+        shutil.copyfile(task / "top_cell.gds", out / "modified.gds")
+        self.check_equiv(out, "PASS", 0)
+        shutil.copyfile(task.parent / "q6/top_cell.gds", out / "modified.gds")
+        self.check_equiv(out, "FAIL", 1)
+        self.assertEqual((out / "success.txt").read_text(), "old score")
+        self.assertFalse((out / "verified.lyrdb").exists())
+
+    def test_single_geometry_only_check_with_custom_output(self):
+        task = self.bench / "drc_bench/drc_essential/L1/q1"
+        out = self.root / "custom result"
+        out.mkdir()
+        shutil.copyfile(task / "top_cell.gds", out / "modified.gds")
+        self.check_equiv(out, "NA", 0, "--task", task)
+        self.assertIn("geometry", (out / "single_check.log").read_text())
+
+    def test_single_ppa_check_needs_only_rtl(self):
+        rel = "ppa_mono/perf/L2/q2"
+        task = self.bench / "ppa_bench" / rel
+        out = self.root / "run1" / rel
+        shutil.copytree(task / "src", out / "src")
+        (out / "equiv.log").write_text("previous batch check")
+        self.check_equiv(out, "PASS", 0)
+        tx = out / "src/uart_tx.v"
+        tx.write_text(tx.read_text().replace("assign txd = txd_reg;", "assign txd = 1;"))
+        self.check_equiv(out, "FAIL_FUNCTIONAL", 1)
+        tx.write_text("invalid Verilog")
+        self.check_equiv(out, "FAIL_INFRA", 2)
+        self.assertEqual((out / "equiv.log").read_text(), "previous batch check")
+        self.assertFalse((out / "orfs_rerun.log").exists())
 
     def test_drc_ignores_clean_report_and_previous_success(self):
         level = "drc_essential/L1"

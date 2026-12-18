@@ -40,19 +40,16 @@ parallel=${PARALLEL:-5}
 
 rerun_drc() {
     local attempt="$1" run="${1%%/*}" rel="${1#*/}"
-    local out="$RES/$attempt" dest="$stage/$attempt" deck="$root/$rel/drc.lydrc"
+    local out="$RES/$attempt" dest="$stage/$attempt"
     mkdir -p "$dest"
     if [[ ! -s "$out/modified.gds" || ! -f "$out/modified.gds" || -L "$out/modified.gds" ]]; then
         echo "$rel/$run: fail (no output: missing or invalid modified.gds)" > "$dest/status.txt"
         return
     fi
-    [[ -f "$deck" ]] || deck="$BENCH/agents/drc/tools/klayout/asap7.lydrc"
     cp "$out/modified.gds" "$dest/"
     cd "$dest"
     echo "Running KLayout on $attempt"
-    # KLayout can return zero even when the rule deck reports an error.
-    if ! klayout -b -rd "in_gds=$dest/modified.gds" -rd "report_file=$dest/report.lyrdb" \
-            -r "$deck" > drc_rerun.log 2>&1 || [[ ! -s report.lyrdb ]] || grep -q '^ERROR:' drc_rerun.log; then
+    if ! bash "$HERE/rerun_drc.sh" "$BENCH" "$root/$rel" "$dest"; then
         echo "$rel/$run: fail (KLayout rerun failed)" > status.txt
         rm -f report.lyrdb
         return
@@ -62,7 +59,7 @@ rerun_drc() {
     echo "$rel/$run: fail (verification incomplete)" > status.txt
 }
 export -f rerun_drc
-export stage root RES BENCH
+export stage root RES BENCH HERE
 for g in "${TASK_GROUP_LIST[@]}"; do
     [[ -d "$root/$g" ]] || { echo "Unknown task group: $g" >&2; exit 1; }
     while IFS= read -r -d '' task; do

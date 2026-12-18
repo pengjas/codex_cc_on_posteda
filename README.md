@@ -51,29 +51,74 @@ from any ORFS checkout that has the commit:
 
 ## Running a session with automatic recording
 
-Sign in to your CLI, then paste this block into Bash from the repository root.
-It starts the agent in the task folder and sends the prompt automatically.
+**One-time setup.** Sign in to Codex or Claude Code. From the repository
+root, install the launcher. It registers the `SessionEnd` hook for each
+launch automatically. No global hook configuration is needed.
+
+```bash
+install -Dm700 "$PWD/posteda-record" "$HOME/.local/bin/posteda-record"
+```
+
+**Run a task.** Paste this block into Bash from the repository root.
+`RESULTS_ROOT` defaults to a sibling of the repo. Change it to any writable
+absolute directory, including one on another drive.
 
 ```bash
 REPO="$PWD"
+RESULTS_ROOT="$(dirname "$REPO")/codex_cc_results"
 AGENT=codex                 # or claude
-LABEL=astra_6_3_xhigh       # results label only, choose the model in the CLI
+LABEL=astra_6_3_xhigh       # folder name only
 TASK="$REPO/tasks/drc/drc_essential/L1/q1"
 
-RESULTS_DIR="$(dirname "$REPO")/codex_cc_results/$AGENT/$LABEL"
+RESULTS_DIR="$RESULTS_ROOT/$AGENT/$LABEL"
 OUT="$RESULTS_DIR/run1/${TASK#*/tasks/*/}"
-(cd "$TASK" && "$REPO/posteda-record" "$AGENT" "$OUT" -- -- \
-  "Read $TASK/prompt.txt and solve the task. Save all outputs in $OUT")
+PROMPT="Read $TASK/prompt.txt and solve the task. Save all outputs in $OUT"
+REC="$HOME/.local/bin/posteda-record"
+(cd "$TASK" && "$REC" "$AGENT" "$OUT" -- -- "$PROMPT")
 ```
 
-For **PPA**, set `TASK="$REPO/tasks/ppa/ppa_mono/perf/L1/q1"` and ensure the
-agent can run Docker. For a new attempt, change `run1` to `run2`, then `run3`.
+The launcher creates `"$OUT"` and passes `--add-dir` for you. If prompted,
+approve that directory. In Codex, use `/hooks` to review and trust the
+`posteda-record --save` hook.
 
-The launcher creates `"$OUT"` and passes `--add-dir`. If prompted, approve
-directory access and trust the recorder’s `SessionEnd` hook.
+**PPA with Docker.** Set `TASK="$REPO/tasks/ppa/ppa_mono/perf/L1/q1"` above.
+If the Codex sandbox blocks Docker, you can replace the last line with the
+command below in an isolated environment. It disables sandbox restrictions
+for the whole session. Writing to an external directory only needs `--add-dir`.
 
-Type **`/exit`** when finished. Open `"$OUT"/trajectory-*.log` to review the
-session. The matching `.jsonl` file contains the original transcript.
+```bash
+(cd "$TASK" && "$REC" codex "$OUT" --sandbox danger-full-access -- "$PROMPT")
+```
+
+Type **`/exit`** to save the readable log (`"$OUT"/trajectory-*.log`) and
+original transcript (`"$OUT"/trajectory-*.jsonl`). Use `run2`, `run3`, etc.
+for subsequent attempts.
+
+## Evaluate one task
+
+After exiting the agent, run this in the same shell.
+
+```bash
+python3 "$REPO/check_task.py" "$OUT"
+```
+
+Each invocation ignores submitted reports and previous scores. It refreshes
+only this task's score, verified reports and logs. Read the verdict in the
+terminal or `"$OUT/single_check.log"`. No run summary is generated.
+
+- **DRC** reruns KLayout on `"$OUT/modified.gds"` with the benchmark deck.
+  Passing requires accepted connectivity and zero remaining errors. For the
+  20 circuit-free Essential L1 tasks, `NA` means the geometry check passed.
+  These layouts still need zero DRC errors.
+- **PPA** simulates `"$OUT/src"` against the original RTL. If it matches,
+  Docker reruns ORFS from that same RTL and `"$OUT/config"` in a clean workspace.
+  Passing requires meeting every original target.
+
+For a custom output folder, append `--task "$TASK"`. For a quick connectivity
+or RTL check without rescoring, append `--equiv-only`. That mode updates only
+`"$OUT/single_check.log"`. Exit codes are `0` for a pass (including an accepted
+geometry-only check), `1` for a failed design and `2` for an error or inconclusive
+check.
 
 ## Output and scoring
 
@@ -91,6 +136,10 @@ the verification, even for an attempt that already has a score.
   Docker image. It keeps `verified_6_finish.rpt`, `verified_6_report.json` and
   `orfs_rerun.log` in the output folder. The benchmark metric and scoring scripts
   use the original targets. PPA runs are sequential and require Docker access.
+
+Keep the benchmark checkout and scoring scripts outside the agent's write
+access. A fresh run prevents reusing fabricated reports. It still executes
+the submitted configuration, and RTL simulation covers only the test inputs.
 
 PPA scoring requires the benchmark's RTL testbenches and host simulators.
 Use Verilator 5 with timing support, Make and a C++ compiler with coroutine
