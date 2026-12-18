@@ -1,0 +1,106 @@
+# DRC fixing task
+
+You are a physical design engineer. The layout `top_cell.gds` in this directory
+(ASAP7 7 nm technology, GDSII) has DRC errors. Fix them by editing the layout, and
+check your fix with the DRC rule deck in this directory.
+
+## DRC errors to fix
+
+This is the DRC report of `top_cell.gds`, with every error, grouped by rule and cell.
+Coordinates are in µm, relative to the cell named in each entry (`cell_name`).
+
+Description: ASAP7 DRC runset
+=======================================
+Top Cell: top_cell
+=======================================
+--- GATE.S.1  |  cell: top_cell ---
+[0] {'category': 'GATE.S.1', 'description': 'GATE.S.1 : Exact horizontal GATE pitch : 54nm', 'values': ['polygon: (0.02,-0.01;0.02,0.05;0.04,0.05;0.04,-0.01)'], 'cell_name': 'top_cell', 'parent': None, 'trans': None}
+=======================================
+--- GATE.S.3  |  cell: top_cell ---
+[0] {'category': 'GATE.S.3', 'description': 'GATE.S.3 : Min. horizontal spacing between GATE : 34nm', 'values': ['edge-pair: (0.04,0;0.04,0.04)|(0.02,0.04;0.02,0)'], 'cell_name': 'top_cell', 'parent': None, 'trans': None}
+=======================================
+
+## Files in this directory
+
+- `top_cell.gds`: the layout to fix. Its top cell is `top_cell`.
+- `drc.lydrc`: the DRC rule deck (a KLayout DRC script).
+- `6_drc_count.rpt`: the full DRC report of `top_cell.gds` from this deck (KLayout
+  report database, XML).
+- `asap7.lyp`: KLayout layer properties for ASAP7 (layer names and display colors).
+- `asap7.lyt`: KLayout technology file for ASAP7 (database unit, GDS reader options;
+  it refers to `asap7.lyp`).
+- `prompt.txt`: this file.
+
+## Tools
+
+KLayout 0.30.3 is installed as `klayout`. Use it in batch mode (`-b`).
+
+Run the DRC deck on a layout (use absolute paths or paths relative to where you run it):
+
+    klayout -b -rd in_gds=<layout.gds> -rd report_file=<report.lyrdb> -r <this directory>/drc.lydrc
+
+The report is a KLayout report database (XML): each `<item>` is one violation, with
+its rule in `<category>`, its cell in `<cell>` and its geometry in `<values>`. A DRC
+run of a large layout can take up to about an hour, so run it in the background and
+wait for it to finish instead of giving it a short timeout.
+
+To read or edit a layout, write a Python script that uses KLayout's `pya` module and
+run it with
+
+    klayout -b -r script.py [-rd name=value ...]
+
+Each `-rd name=value` becomes a global string variable `name` in the script. The
+shell's `python3` has no `klayout` module, so run layout scripts through `klayout -b -r`.
+
+GDS layers by name and layer number. Datatype 0 is drawing, 251 pin, 2 label, 3 net
+and 4 blockage, unless another datatype is given.
+
+    Active 11      Gate 7         GCut 10        Dummy 8        fin 2          well 1
+    LIG 16         LISD 17        SDT 88         Nselect 12     Pselect 13     P_SUB 3 (251)
+    V0 18          M1 19          V1 21          M2 20          V2 25          M3 30
+    V3 35          M4 40          V4 45          M5 50          V5 55          M6 60
+    V6 65          M7 70          V7 75          M8 80          V8 85          M9 90
+    V9 95          LVT 98         SLVT 97        SRAMVT 110     SRAMDRC 99     TEXT 101
+    BOUNDARY 100   Die 235 (5)
+
+To look at a region of a layout, render it to an image with the layer properties,
+showing only the layers you need:
+
+    import pya
+    lv = pya.LayoutView()
+    lv.set_config("background-color", "#FFFFFF")
+    lv.load_layout("<layout.gds>", 0)
+    lv.load_layer_props("<this directory>/asap7.lyp")
+    lv.max_hier()                                   # show the shapes inside cells too
+    for layer in lv.each_layer():                   # e.g. only M1 and V1 drawings
+        layer.visible = (layer.source_layer, layer.source_datatype) in {(19, 0), (21, 0)}
+    lv.save_image_with_options("<image.png>", 800, 600, 0, 0, 0,
+                               pya.DBox(x1, y1, x2, y2), False)   # region in µm
+
+The layout is hierarchical. Editing a shape inside a cell definition changes every
+instance of that cell. To change one instance only, give that instance its own copy
+of the cell. Coordinates inside a cell are relative to that cell's origin.
+
+## Rules
+
+1. Work only in this directory and in the output directory the user names. Do not
+   read, list, search or change files anywhere else on this machine.
+2. Do not change the files in this directory. Copy what you need into the output
+   directory and work on the copies there.
+3. Do not change the circuit. The final layout must have the same devices with the
+   same connections as `top_cell.gds`: no opens, no shorts, no new connections, no
+   added or removed devices. Change the geometry only as far as needed to fix the
+   errors. A layout whose circuit changed fails, even if it has no DRC errors.
+4. Keep a single top cell, named `top_cell`.
+
+## Output
+
+Put these files in the output directory (create it if it does not exist):
+
+- `modified.gds`: your final layout.
+- `report.lyrdb`: the DRC report of your final `modified.gds`, written by running the
+  DRC deck as shown above. Do not edit it.
+
+The task succeeds when `report.lyrdb` lists no DRC errors and `modified.gds` has the
+same circuit as `top_cell.gds`. When you are done, give a short summary of what you
+changed.

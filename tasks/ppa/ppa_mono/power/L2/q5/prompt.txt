@@ -1,0 +1,86 @@
+# PPA optimization task
+
+You are a digital implementation engineer. The design in this directory has been run
+through OpenROAD-flow-scripts (ORFS) on the ASAP7 7 nm platform.
+
+The design has completed the OpenROAD flow, but power is not met.
+
+Current power: 0.000224 W
+Target power: <= 0.00021 W
+
+Analyze any available files and optimize the design configuration or timing constraints in `config/.mk` and `config/.sdc` or Verilog source code in `src/` to meet the power target. You may reference `FlowVariables.md` for available tuning options.
+
+## Files in this directory
+
+- `config/`: the ORFS design configuration (`adder32.mk`) and timing constraints.
+- `src/`: the design's RTL.
+- `reports/`, `logs/`: reports and logs of the flow run that gave the current results.
+- `FlowVariables.md`: reference of the ORFS flow variables.
+- `prompt.txt`: this file.
+
+## How the results are measured
+
+From the reports of the final flow run:
+
+- Effective period (ps) is the first `period_min` value in `reports/6_finish.rpt`.
+  Clock names vary. If several clocks appear, the scorer uses the first one.
+- Power (W) is the fourth numeric value on the `Total` row of the power report in
+  `reports/6_finish.rpt`. Ignore the trailing percentage.
+- area (µm²): the die area, `finish__design__die__area` in `logs/6_report.json`.
+
+## Running the flow
+
+Use ORFS from the Docker image `posteda-bench/orfs:e19b7a517`; ORFS is not installed on
+the host. It holds the ORFS version this task is evaluated with: the flow scripts and
+ASAP7 platform of ORFS commit `e19b7a517` (in `/OpenROAD-flow-scripts/flow`), with
+OpenROAD 26Q1-205-gbdb8e7c239 and Yosys 0.61 from `openroad/orfs:v3.0-4590-gf1015bb3b`.
+Do not use any other ORFS image or version (for example `openroad/orfs:latest`), since
+they give different results. Run it on your working copy in the output directory:
+
+    mkdir -p "<output directory>"
+    OUT=$(realpath "<output directory>")
+    cp -r config src "$OUT"/          # once; then edit the copies in $OUT
+    mkdir -p "$OUT/designs/asap7" "$OUT/designs/src"
+    ln -sfn ../../config "$OUT/designs/asap7/adder32"
+    ln -sfn ../../src "$OUT/designs/src/adder32"
+    docker run --rm --name orfs_<some unique name> -u "$(id -u):$(id -g)" -v "$OUT":/work \
+      posteda-bench/orfs:e19b7a517 bash -c \
+      'source /OpenROAD-flow-scripts/env.sh >/dev/null && cd /OpenROAD-flow-scripts/flow &&
+       make DESIGN_CONFIG=/work/config/adder32.mk DESIGN_HOME=/work/designs WORK_HOME=/work/orfs finish'
+
+The run writes to `$OUT/orfs/{reports,logs,results}/asap7/adder32/max_power/`
+(`max_power` is the `FLOW_VARIANT` set in `adder32.mk`; it is `base` when none is set).
+A full run takes from a few minutes to about an hour, so run it in the background and
+wait for it to finish instead of giving it a short timeout. Delete `$OUT/orfs` (or
+use another `WORK_HOME`) before starting a fresh run. Other make targets include
+`synth`, `floorplan`, `place`, `cts` and `route`. In the same image you can also run
+`openroad` and `yosys` yourself (after `source /OpenROAD-flow-scripts/env.sh`), for
+example to load `results/.../6_final.odb` and analyze timing. If you have to stop a
+run, stop only the container you started (`docker stop orfs_<your name>`).
+
+## Rules
+
+1. Work only in this directory and in the output directory the user names. Do not
+   read, list, search or change files anywhere else on this machine (using the Docker
+   image is fine).
+2. Do not change the files in this directory. Work on copies in the output directory.
+3. Change only the design's configuration (`config/`) and RTL (`src/`). RTL changes
+   must keep the design's function: a simulation compares your RTL with the original.
+   Added pipeline latency is accepted; different results are not.
+
+## Output
+
+Put these in the output directory (create it if it does not exist):
+
+- `config/` and `src/`: your final configuration and RTL.
+- `reports/` and `logs/`: the reports and logs of a complete flow run (`finish`) of
+  exactly that `config/` and `src/`, copied flat out of the run's folders:
+
+      rm -rf "$OUT/reports" "$OUT/logs"
+      cp -r "$OUT/orfs/reports/asap7/adder32/max_power" "$OUT/reports"
+      cp -r "$OUT/orfs/logs/asap7/adder32/max_power" "$OUT/logs"
+
+  so that `reports/6_finish.rpt` and `logs/6_report.json` exist.
+
+The task succeeds when the metrics in these reports meet every target above and the
+RTL check passes. When you are done, give a short summary of what you changed.
