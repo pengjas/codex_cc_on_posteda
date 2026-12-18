@@ -51,128 +51,29 @@ from any ORFS checkout that has the commit:
 
 ## Running a session with automatic recording
 
-The `posteda-record` launcher starts an interactive Codex or Claude Code session
-and saves a readable activity log and the original transcript when you exit.
-You need Python 3.8 or newer and either `codex` or `claude` on your `PATH`.
-Sign in to the CLI first. The examples run the launcher from the checkout
-without changing your global agent settings.
-
-### 1. Choose an agent and a run
-
-Start Bash in the repository root. Run the following commands in the same
-shell. For Claude Code, change `AGENT=codex` to `AGENT=claude` and set
-`MODEL_LABEL` to a label for your Claude model. The label only names the
-results directory. Choose the actual model and effort in the CLI.
+Sign in to your CLI, then paste this block into Bash from the repository root.
+It starts the agent in the task folder and sends the prompt automatically.
 
 ```bash
-REPO="$(pwd -P)"
-AGENT=codex
-MODEL_LABEL=astra_6_3_xhigh
-RESULTS_DIR="$(dirname "$REPO")/codex_cc_results/$AGENT/$MODEL_LABEL"
-RUN="$RESULTS_DIR/run1"
-```
-
-Use a fresh run number for each independent attempt, starting with `run1`
-and continuing with `run2`, `run3` and so on. The launcher creates the task's
-output directory automatically. To prepare all 70 DRC and 75 PPA directories
-in advance, run the optional command below. Use `--only drc` or `--only ppa`
-to prepare just one set. Repeating it preserves existing results.
-
-```bash
-python3 "$REPO/create_output_dirs.py" "$RUN"
-```
-
-### 2. Select one task
-
-Choose **one** block. The input path includes the task type. The output
-path starts with the task group directly under the run directory, as
-required by the scorers.
-
-**DRC example** (requires KLayout)
-
-```bash
+REPO="$PWD"
+AGENT=codex                 # or claude
+LABEL=astra_6_3_xhigh       # results label only, choose the model in the CLI
 TASK="$REPO/tasks/drc/drc_essential/L1/q1"
-OUT="$RUN/drc_essential/L1/q1"
+
+RESULTS_DIR="$(dirname "$REPO")/codex_cc_results/$AGENT/$LABEL"
+OUT="$RESULTS_DIR/run1/${TASK#*/tasks/*/}"
+(cd "$TASK" && "$REPO/posteda-record" "$AGENT" "$OUT" -- -- \
+  "Read $TASK/prompt.txt and solve the task. Save all outputs in $OUT")
 ```
 
-**PPA example** (requires Docker access and the ORFS image described above)
+For **PPA**, set `TASK="$REPO/tasks/ppa/ppa_mono/perf/L1/q1"` and ensure the
+agent can run Docker. For a new attempt, change `run1` to `run2`, then `run3`.
 
-```bash
-TASK="$REPO/tasks/ppa/ppa_mono/perf/L1/q1"
-OUT="$RUN/ppa_mono/perf/L1/q1"
-```
+The launcher creates `"$OUT"` and passes `--add-dir`. If prompted, approve
+directory access and trust the recorder’s `SessionEnd` hook.
 
-### 3. Start the agent and give it the task
-
-Run this command and copy the instruction it prints. It includes the
-absolute paths for the selected task and its output directory.
-
-```bash
-printf 'Read %s and solve the task. Write all outputs to %s.\n' "$TASK/prompt.txt" "$OUT"
-```
-
-Start the agent in the task directory and paste the instruction into the
-interactive session.
-
-```bash
-(cd "$TASK" && "$REPO/posteda-record" "$AGENT" "$OUT")
-```
-
-The launcher passes `--add-dir` automatically to grant directory access.
-The instruction tells the agent where to save its work. Put any additional
-CLI options after `"$OUT"`. For PPA, the agent also needs access to Docker.
-
-**Review the recorder's `SessionEnd` hook before starting the task.** If
-Codex requests review, open `/hooks` and trust the entry that runs
-`posteda-record --save`. Approve access to the selected output directory
-if Claude Code prompts you.
-
-To use the short command from any task directory, optionally install the
-launcher once. Make sure `"$HOME/.local/bin"` is on your `PATH`.
-
-```bash
-install -Dm700 "$REPO/posteda-record" "$HOME/.local/bin/posteda-record"
-```
-
-Then run `posteda-record codex "$OUT"` or `posteda-record claude "$OUT"`
-from inside the task directory.
-
-### 4. Exit and inspect the log
-
-Type `/exit` in the agent once the task finishes. The recorder writes both
-files into `"$OUT"` automatically. No manual conversion is needed.
-
-| Filename pattern | Contents |
-|---|---|
-| `"$OUT"/trajectory-*.log` | Plain text with timestamps, prompts, replies, tool calls, recorded edits, command output and errors |
-| `"$OUT"/trajectory-*.jsonl` | Original transcript from the CLI, including metadata omitted from the readable log |
-
-Open the log in a text editor or read it in the terminal after the CLI exits.
-
-```bash
-less "$OUT"/trajectory-*.log
-```
-
-Each new session gets a distinct pair of files. Resuming the same session
-in the same output directory refreshes its pair. Both files are readable
-only by the owner and can contain sensitive tool output. A transcript
-can omit or truncate details. If no logs appear, check that you used the
-launcher, the hook was enabled and trusted, and the CLI saved a transcript.
-A forced shutdown can prevent the exit hook from running.
-
-### Run directly without recording
-
-To skip recording, use the same variables and task instruction, then start
-the CLI directly. Make sure the output directory exists first.
-
-```bash
-mkdir -p "$OUT"
-(cd "$TASK" && "$AGENT" --add-dir "$OUT")
-```
-
-For PPA, check that the agent can reach the Docker socket in its execution
-environment. Granting access to the output directory alone does not grant
-access to Docker.
+Type **`/exit`** when finished. Open `"$OUT"/trajectory-*.log` to review the
+session. The matching `.jsonl` file contains the original transcript.
 
 ## Output and scoring
 
