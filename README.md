@@ -201,6 +201,11 @@ terminal or `"$OUT/single_check.log"`. No run summary is generated.
   Docker reruns ORFS from that same RTL and `"$OUT/config"` in a clean workspace.
   Passing requires meeting every original target.
 
+Both DRC scorers use the connectivity checker from `POSTEDA_BENCH`.
+Update that checkout before rescoring Reasoning L2 Q4 and L3 Q5. Older
+versions can reject equivalent layouts with symmetric outputs or isolated
+dummy poly.
+
 For a custom output folder, append `--task "$TASK"`. For a quick connectivity
 or RTL check without rescoring, append `--equiv-only`. That mode updates only
 `"$OUT/single_check.log"`. Exit codes are `0` for a pass (including an accepted
@@ -264,6 +269,14 @@ Run `python3 -B -m unittest -v test_scoring` to check how scoring
 handles stale reports and failed reruns. The scoring tests use KLayout,
 the benchmark and its RTL checker. They simulate the ORFS run, so Docker is
 optional for these tests.
+
+To replay the two connectivity regressions, point `POSTEDA_DRC_REGRESSION_RUN`
+at a run containing known-equivalent layouts for both tasks. The test works on
+temporary copies and leaves the saved scores unchanged.
+
+```bash
+POSTEDA_DRC_REGRESSION_RUN="$RESULTS_DIR/run1" python3 -B -m unittest -v test_scoring.FinalDesignTests.test_drc_connectivity_regressions
+```
 
 ## Notes
 

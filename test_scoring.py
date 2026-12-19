@@ -116,6 +116,17 @@ echo '{"finish__design__die__area": 262.44}' > "$work/orfs/logs/asap7/gcd/gcd/6_
         self.assertEqual((out / "success.txt").read_text(), "old score")
         self.assertFalse((out / "verified.lyrdb").exists())
 
+    @unittest.skipUnless(os.environ.get("POSTEDA_DRC_REGRESSION_RUN"),
+                         "requires a run with the two known-equivalent layouts")
+    def test_drc_connectivity_regressions(self):
+        run = Path(os.environ["POSTEDA_DRC_REGRESSION_RUN"])
+        for rel in ("drc_reasoning/L2/q4", "drc_reasoning/L3/q5"):
+            with self.subTest(task=rel):
+                out = self.root / "run1" / rel
+                out.mkdir(parents=True)
+                shutil.copyfile(run / rel / "modified.gds", out / "modified.gds")
+                self.check_equiv(out, "PASS", 0)
+
     def test_single_geometry_only_check_with_custom_output(self):
         task = self.bench / "drc_bench/drc_essential/L1/q1"
         out = self.root / "custom result"
