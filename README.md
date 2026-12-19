@@ -51,9 +51,50 @@ from any ORFS checkout that has the commit:
 
 ## Run a queue of tasks
 
-Sign in to your CLI, then choose one command below from the repository root.
+Choose a self-hosted run below or sign in to your CLI for a hosted run.
 Each task starts a fresh session in its own directory with the task prompt
 and a separate output folder. Both runners skip nonempty task folders.
+
+### Self-hosted Codex or Claude Code
+
+Set `--model` to the exact ID served by vLLM. You can omit it when
+the server offers only one model. No cloud login or recorder installation
+is needed. From the repository root, choose one command.
+
+```bash
+AGENT=codex  # or claude
+MODEL=google/gemma-4-31B-it
+RESULTS="$(dirname "$PWD")/codex_cc_results/$AGENT"
+
+# Interactive. Type /exit to save the session and advance.
+python3 "$PWD/run_local_interactive.py" "$AGENT" "$RESULTS/local_interactive/run1" --model "$MODEL"
+
+# Unattended. On an isolated runner, add --allow-bash for Claude Code.
+python3 "$PWD/run_local_batch.py" "$AGENT" "$RESULTS/gemma4" \
+  --base-url http://127.0.0.1:9888 --model "$MODEL" --parallel 3 --runs 3
+```
+
+- `--runs 3` repeats the task selection in `run1`, `run2` and `run3` under
+  the model directory. Rerun the command to skip nonempty task folders.
+  Omit `--runs` to write a single run directly into the supplied directory.
+- `--parallel 3` keeps up to three tasks running across all runs, with separate client
+  state, outputs and logs. The default is one. If a client fails, running
+  tasks finish and the queue stops launching new ones.
+- `--limit` caps new sessions per run. Use `--only drc` or `--only ppa` for one suite.
+- `--base-url` defaults to `http://127.0.0.1:9888`. Set `VLLM_API_KEY` in
+  the environment if required. Use a separate run directory for each model.
+- **Claude Code batch** needs `--allow-bash` to run KLayout and Docker.
+  This permits shell commands without confirmation. Use an isolated runner.
+- **Codex batch** uses workspace-write with approval requests denied. Use
+  `--ppa-full-access` only on an isolated machine if Docker needs it.
+
+Both modes save raw JSONL and readable trajectory logs in each task's
+output folder. Interactive runs use temporary client settings, so you may
+see setup or trust prompts once per queue. Exit normally to export the
+transcript. Batch runs stream events and also save stderr and status.
+The runners check the model list before starting and never retry with a
+cloud provider. Codex needs the Responses API and Claude Code needs the
+Messages API. The model must support tool calls.
 
 ### Interactive Codex or Claude Code
 
@@ -217,7 +258,7 @@ The DRC and PPA summaries are saved in `"$RESULTS_DIR/final_summary_report.log"`
 and `"$RESULTS_DIR/ppa_summary.txt"` respectively.
 
 From the repository root, run
-`python3 -B -m unittest -v test_recording test_run_codex test_run_interactive`
+`python3 -B -m unittest -v test_recording test_run_codex test_run_interactive test_self_hosted`
 to check recording and session handoff with local stand-ins for both CLIs.
 Run `python3 -B -m unittest -v test_scoring` to check how scoring
 handles stale reports and failed reruns. The scoring tests use KLayout,

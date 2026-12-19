@@ -25,7 +25,7 @@ def agent_options(args, kind):
     return options
 
 
-def pending_tasks(root, selection, limit):
+def pending_tasks(root, selection, limit, runs=None):
     if root == TASKS.resolve() or TASKS.resolve() in root.parents:
         raise ValueError("Choose a run directory outside the task inputs")
     only = selection if selection in ("drc", "ppa") else None
@@ -37,31 +37,66 @@ def pending_tasks(root, selection, limit):
         tasks = [(kind, rel) for kind, rel in tasks if rel == prefix or prefix in rel.parents]
         if not tasks:
             raise ValueError(f"No tasks match {selection}")
-    pending = []
-    for kind, rel in tasks:
-        out = root / rel
-        if out.resolve() != out:
-            raise ValueError(f"Refusing a symlinked output path: {out}")
-        if not out.exists() or not any(out.iterdir()):
-            pending.append((kind, TASKS / kind / rel, out))
-    return pending[:limit], len(tasks) - len(pending)
+    # An explicit count makes root the model directory, even for --runs 1.
+    roots = (root,) if runs is None else (root / f"run{i}" for i in range(1, runs + 1))
+    plan = []
+    skipped = 0
+    for run in roots:
+        pending = []
+        for kind, rel in tasks:
+            out = run / rel
+            if out.resolve() != out:
+                raise ValueError(f"Refusing a symlinked output path: {out}")
+            if out.exists() and any(out.iterdir()):
+                skipped += 1
+            else:
+                pending.append((kind, TASKS / kind / rel, out))
+        plan.extend(pending[:limit])
+    return plan, skipped
 
 
-def parse_queue(description, *, interactive=False):
+def parse_queue(description, *, interactive=False, local=False):
     parser = argparse.ArgumentParser(description=description)
-    if interactive:
+    if interactive or local:
         parser.add_argument("agent", choices=("codex", "claude"))
     else:
         parser.set_defaults(agent="codex")
-    parser.add_argument("run_dir", type=Path, help="Output root for one run (e.g. run1)")
+    parser.add_argument("run_dir", type=Path, help="Output directory for one run" if interactive
+                        else "Output directory for one run, or the parent directory with --runs")
     parser.add_argument("--only", help="drc, ppa, or a group, level or task under the run directory")
-    parser.add_argument("--limit", type=int, help="Maximum number of new sessions")
-    parser.add_argument("--model", help="Model ID (default: CLI configuration)")
+    parser.add_argument("--limit", type=int, help="Maximum new sessions per run")
+    parser.add_argument("--base-url", default="http://127.0.0.1:9888" if local else None,
+                        help="Use a self-hosted server, with or without /v1")
+    parser.add_argument("--model", help="Served model ID (auto-detected on a single-model server)"
+                        if local else "Model ID (default: CLI configuration)")
+    if not interactive:
+        parser.add_argument("--runs", type=int, metavar="N",
+                            help="Repeat the selection under run1 through runN")
+        parser.add_argument("--parallel", type=int, default=1, metavar="N",
+                            help="Run up to N self-hosted sessions at once (default: 1)")
+    if local and not interactive:
+        parser.add_argument("--allow-bash", action="store_true",
+                            help="Allow unattended Claude shell commands on an isolated runner")
     parser.add_argument("--effort", choices=("minimal", "low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--ppa-full-access", action="store_true",
                         help="Disable the Codex sandbox for PPA only. Use only on an isolated runner.")
     parser.add_argument("--dry-run", action="store_true", help="Preview tasks without launching sessions")
     args = parser.parse_args()
+    if args.base_url is not None:
+        from self_hosted import server_root
+        try:
+            args.base_url = server_root(args.base_url)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if getattr(args, "allow_bash", False) and args.agent != "claude":
+            parser.error("--allow-bash is for Claude Code only")
+    if not interactive:
+        if args.runs is not None and args.runs < 1:
+            parser.error("--runs must be positive")
+        if args.parallel < 1:
+            parser.error("--parallel must be positive")
+        if args.parallel > 1 and not args.base_url:
+            parser.error("--parallel requires a self-hosted server. Specify --base-url")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     if args.agent == "claude" and args.ppa_full_access:
@@ -70,11 +105,15 @@ def parse_queue(description, *, interactive=False):
         parser.error(f"{args.agent} does not support --effort {args.effort}")
     root = args.run_dir.expanduser().resolve()
     try:
-        plan, skipped = pending_tasks(root, args.only, args.limit)
+        plan, skipped = pending_tasks(root, args.only, args.limit, getattr(args, "runs", None))
     except ValueError as exc:
         parser.error(str(exc))
     print(f"{len(plan)} to run, {skipped} nonempty folders skipped under {root}", flush=True)
     if args.dry_run:
+        if args.base_url:
+            print(f"{args.agent} at {args.base_url} using {args.model or 'the only served model'}")
+            if not interactive:
+                print(f"Parallel sessions: up to {args.parallel}")
         for _, task, out in plan:
             print(f"{task} -> {out}")
         return args, []
