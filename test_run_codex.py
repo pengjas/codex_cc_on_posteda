@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -39,6 +40,12 @@ assert sys.stdin.read() == ""
 print(json.dumps({"type":"thread.started", "thread_id": str(os.getpid())}))
 print(json.dumps({"type":"item.completed", "item":{"type":"command_execution",
     "command":"echo testing", "aggregated_output":"test output", "exit_code":0}}))
+if os.getenv("HANG") == out.name:
+    import signal, subprocess, time
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    subprocess.Popen(["sleep", "20"])  # Holds stdout open after the client dies.
+    print('{"type":', end="", flush=True)
+    time.sleep(20)
 if os.getenv("CASE") == "failure":
     print("request failed", file=sys.stderr)
     print(json.dumps({"type":"turn.failed"}))
@@ -71,6 +78,7 @@ print(json.dumps({"type":"turn.completed"}))
         self.assertIn("2 to run", self.batch("--only", "ppa", "--dry-run"))
         self.assertIn("1 to run", self.batch("--only", "ppa_multi/L2/q8", "--dry-run"))
         self.batch("--only", "missing", code=2)
+        self.batch("--timeout", "0", code=2)
         self.assertFalse(self.run.exists())
         self.batch("--limit", "1")
         self.assertIn("4 to run", self.batch("--dry-run"))
@@ -110,8 +118,26 @@ print(json.dumps({"type":"turn.completed"}))
                 self.run = self.run.parent / case
                 self.batch("--only", "drc", code=1)
                 jobs = list(self.run.rglob("codex-status.json"))
-                self.assertEqual(len(jobs), 3 if case == "missing" else 1)
-                self.assertEqual(json.loads(jobs[0].read_text())["state"], state)
+                self.assertEqual(len(jobs), 3)
+                self.assertEqual({json.loads(p.read_text())["state"] for p in jobs}, {state})
+
+    def test_timeout_preserves_partial_logs_and_continues(self):
+        self.env["HANG"] = "q1"
+        started = time.monotonic()
+        result = self.batch("--only", "drc", "--timeout", "1", code=1)
+        self.assertLess(time.monotonic() - started, 15)  # No 20-second wait on the child.
+        self.assertIn("1 timed out", result)
+        level = self.run / "drc_essential/L1"
+        status = json.loads((level / "q1/codex-status.json").read_text())
+        self.assertEqual(status["state"], "timed_out")
+        self.assertEqual(status["timeout_seconds"], 1)
+        self.assertLess(status["exit_code"], 0)
+        self.assertTrue((level / "q1/trajectory-codex.jsonl").read_bytes().endswith(b'{"type":'))
+        self.assertIn("TIMEOUT", (level / "q1/trajectory-codex.log").read_text())
+        for task in ("q2", "q10"):
+            self.assertEqual(json.loads((level / task / "codex-status.json").read_text())["state"],
+                             "completed")
+        self.assertIn("0 to run", self.batch("--only", "drc", "--dry-run"))
 
 
 if __name__ == "__main__":

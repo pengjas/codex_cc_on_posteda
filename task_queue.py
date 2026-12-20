@@ -74,6 +74,8 @@ def parse_queue(description, *, interactive=False, local=False):
                             help="Repeat the selection under run1 through runN")
         parser.add_argument("--parallel", type=int, default=1, metavar="N",
                             help="Run up to N self-hosted sessions at once (default: 1)")
+        parser.add_argument("--timeout", type=int, metavar="SECONDS",
+                            help="Wall-clock limit per session in seconds (default: unlimited)")
     if local and not interactive:
         parser.add_argument("--allow-bash", action="store_true",
                             help="Allow unattended Claude shell commands on an isolated runner")
@@ -95,6 +97,8 @@ def parse_queue(description, *, interactive=False, local=False):
             parser.error("--runs must be positive")
         if args.parallel < 1:
             parser.error("--parallel must be positive")
+        if args.timeout is not None and args.timeout < 1:
+            parser.error("--timeout must be positive")
         if args.parallel > 1 and not args.base_url:
             parser.error("--parallel requires a self-hosted server. Specify --base-url")
     if args.limit is not None and args.limit < 1:

@@ -61,6 +61,9 @@ if os.getenv("PARALLEL_TEST"):
     wait_for(lambda: len(list(out.parent.glob("*/start"))) >= 3)
     if os.environ["PARALLEL_TEST"] == "interrupt":
         time.sleep(10)
+    elif os.environ["PARALLEL_TEST"] == "timeout":
+        if out.name == "q1":
+            time.sleep(10)
     elif os.environ["PARALLEL_TEST"] == "fail":
         if out.name == "q1":
             sys.exit(1)
@@ -142,7 +145,7 @@ class LocalTests(unittest.TestCase):
                     self.assertIn("echo hello", log)
                     self.assertIn("hello from tool", log)
 
-    def parallel_jobs(self, agent):
+    def parallel_jobs(self, agent, *extra):
         self.out = self.home / ("parallel " + agent)
         self.plan = []
         for i in range(1, 7):
@@ -150,7 +153,7 @@ class LocalTests(unittest.TestCase):
             task.mkdir(exist_ok=True)
             (task / "prompt.txt").write_text("test")
             self.plan.append(("drc", task, self.out / task.name))
-        return self.args(agent, "--parallel", "3", "--model", "test/model")
+        return self.args(agent, "--parallel", "3", "--model", "test/model", *extra)
 
     def test_parallel_limit_refill_and_model(self):
         for agent in ("codex", "claude"):
@@ -177,14 +180,15 @@ class LocalTests(unittest.TestCase):
                     peak = max(peak, running)
                 self.assertEqual(peak, 3)
 
-    def test_parallel_failure_drains_only_active_sessions(self):
-        args = self.parallel_jobs("codex")
-        with patch.dict(os.environ, PARALLEL_TEST="fail"):
-            self.assertEqual(self.run_local(args, run_codex.run_queue), 1)
-        statuses = {p.parent.name: json.loads(p.read_text())["state"]
-                    for p in self.out.glob("*/codex-status.json")}
-        self.assertEqual(statuses, {"q1": "failed", "q2": "completed", "q3": "completed"})
-        self.assertFalse((self.out / "q4").exists())
+    def test_parallel_queue_continues_after_failures_and_timeouts(self):
+        for agent, case, state in (("codex", "fail", "failed"), ("claude", "timeout", "timed_out")):
+            with self.subTest(agent=agent), patch.dict(os.environ, PARALLEL_TEST=case):
+                args = self.parallel_jobs(agent, "--timeout", "2")
+                self.assertEqual(self.run_local(args, run_codex.run_queue), 1)
+                statuses = {p.parent.name: json.loads(p.read_text())["state"]
+                            for p in self.out.glob(f"*/{agent}-status.json")}
+                self.assertEqual(statuses, {f"q{i}": state if i == 1 else "completed"
+                                            for i in range(1, 7)})
 
     def test_parallel_interrupt(self):
         args = self.parallel_jobs("codex")
@@ -253,7 +257,7 @@ class LocalTests(unittest.TestCase):
 
     def test_parallel_count(self):
         self.assertEqual(self.args("codex").parallel, 1)
-        for option in ("--parallel", "--runs"):
+        for option in ("--parallel", "--runs", "--timeout"):
             for value in ("0", "-2", "1.5"):
                 with self.assertRaises(SystemExit), patch("sys.stderr", io.StringIO()):
                     self.args("codex", option, value)

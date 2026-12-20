@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run a fresh, non-interactive Codex session in each selected PostEDA task."""
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 import json
@@ -41,6 +42,19 @@ def event_text(event):
     return json.dumps(event, ensure_ascii=False, indent=2)
 
 
+def stop_client(proc):
+    """Stop this session and any tools still holding its output pipe open."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 class ActiveClients:
     """Track parallel clients so Ctrl+C also stops processes launched by worker threads."""
 
@@ -64,13 +78,10 @@ class ActiveClients:
             self.interrupted = True
             clients = list(self.clients)
         for proc in clients:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            stop_client(proc)
 
 
-def record(cmd, task, out, status, env=None, *, render=None, active=None):
+def record(cmd, task, out, status, env=None, *, render=None, active=None, timeout=None):
     agent = cmd[0]
     # An exclusive create also prevents two batch runners claiming the same task.
     with (out / f"trajectory-{agent}.jsonl").open("xb") as raw, \
@@ -78,12 +89,25 @@ def record(cmd, task, out, status, env=None, *, render=None, active=None):
          (out / f"{agent}-stderr.log").open("xb") as err:
         print("USER", cmd[-1], sep="\n", file=log, flush=True)
         completed = False
-        with subprocess.Popen(cmd, cwd=task, env=env, start_new_session=active is not None,
+        timed_out = False
+        with subprocess.Popen(cmd, cwd=task, env=env, start_new_session=True,
                               stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=err) as proc:
+            # A model can stop emitting events mid-turn. Enforce the deadline
+            # independently of the blocking read, including partial JSON lines.
+            def expire():
+                nonlocal timed_out
+                timed_out = True
+                stop_client(proc)
+
+            timer = None
             try:
                 if active is not None:
                     active.add(proc)
+                if timeout is not None:
+                    status["timeout_seconds"] = timeout
+                    timer = threading.Timer(timeout, expire)
+                    timer.start()
                 for line in proc.stdout:
                     raw.write(line)
                     raw.flush()
@@ -115,12 +139,18 @@ def record(cmd, task, out, status, env=None, *, render=None, active=None):
                 if active is not None and active.interrupted:
                     raise KeyboardInterrupt
             except BaseException:
-                proc.terminate()
+                stop_client(proc)
                 raise
             finally:
+                if timer is not None:
+                    timer.cancel()
+                    timer.join()
                 if active is not None:
                     active.remove(proc)
-        return status["exit_code"] == 0 and completed
+        if timed_out:
+            print(f"\n[{timestamp()}] TIMEOUT after {timeout} seconds", file=log)
+            return "timed_out"
+        return "completed" if status["exit_code"] == 0 and completed else "failed"
 
 
 def missing_outputs(kind, out):
@@ -149,14 +179,14 @@ def launch(args, kind, task, out, env=None, *, render=None, active=None):
     if env is not None:
         status.update(base_url=args.base_url, model=args.model)
     try:
-        ok = record(cmd, task, out, status, env, render=render, active=active)
+        status["state"] = record(cmd, task, out, status, env, render=render,
+                                 active=active, timeout=args.timeout)
     except KeyboardInterrupt:
         status["state"] = "interrupted"
     else:
         status["missing"] = missing_outputs(kind, out)
-        status["state"] = "incomplete" if status["missing"] else "completed"
-        if not ok:
-            status["state"] = "failed"
+        if status["state"] == "completed" and status["missing"]:
+            status["state"] = "incomplete"
     status["finished"] = timestamp()
     with (out / f"{args.agent}-status.json").open("x", encoding="utf-8") as f:
         json.dump(status, f, indent=2)
@@ -172,15 +202,14 @@ def isolated_task(args, job, env, render, active=None):
 
 
 def parallel_results(args, plan, env, render):
-    """Fill free slots as tasks finish. A failed client stops new starts."""
+    """Refill free slots after successful, failed and timed-out sessions."""
     active = ActiveClients()
     jobs = iter(enumerate(plan, 1))
     pending = {}
-    stopped = False
     with ThreadPoolExecutor(max_workers=args.parallel) as pool:
         try:
             while True:
-                while not stopped and len(pending) < args.parallel:
+                while len(pending) < args.parallel:
                     entry = next(jobs, None)
                     if entry is None:
                         break
@@ -193,10 +222,7 @@ def parallel_results(args, plan, env, render):
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
                     out = pending.pop(future)
-                    state = future.result()
-                    if state in ("failed", "interrupted"):
-                        stopped = True
-                    yield out, state
+                    yield out, future.result()
         except KeyboardInterrupt:
             active.interrupt()
             raise
@@ -210,8 +236,6 @@ def serial_results(args, plan, env, render):
         else:
             state = launch(args, *job, env, render=render)
         yield job[2], state
-        if state in ("failed", "interrupted"):
-            break
 
 
 def run_queue(args, plan, env=None):
@@ -224,24 +248,21 @@ def run_queue(args, plan, env=None):
             print("Warning: Claude can run shell commands without approval.", file=sys.stderr)
         else:
             print("Claude batch shell commands require --allow-bash on an isolated runner.", file=sys.stderr)
-    incomplete = 0
-    failed = False
+    counts = Counter()
     results = parallel_results if args.parallel > 1 else serial_results
     for out, state in results(args, plan, env, render):
         print(f"  {state}  {out}", flush=True)
+        counts[state] += 1
         if state == "interrupted":
             return 130
-        if state == "failed":
-            print(f"{args.agent} failed. See {out / (args.agent + '-stderr.log')} "
+        if state in ("failed", "timed_out"):
+            reason = "failed" if state == "failed" else f"timed out after {args.timeout} seconds"
+            print(f"{args.agent} {reason}. See {out / (args.agent + '-stderr.log')} "
                   f"and {out / ('trajectory-' + args.agent + '.log')}",
                   file=sys.stderr)
-            failed = True
-        if state == "incomplete":
-            incomplete += 1
-    if failed:
-        return 1
-    print(f"Finished. {incomplete} sessions had missing outputs.")
-    return int(incomplete > 0)
+    print(f"Finished. {counts['completed']} completed, {counts['failed']} failed, "
+          f"{counts['timed_out']} timed out, {counts['incomplete']} incomplete.")
+    return int(any(counts[state] for state in ("failed", "timed_out", "incomplete")))
 
 
 def main(*, local=False):

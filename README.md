@@ -55,6 +55,12 @@ Choose a self-hosted run below or sign in to your CLI for a hosted run.
 Each task starts a fresh session in its own directory with the task prompt
 and a separate output folder. Both runners skip nonempty task folders.
 
+**Unattended runs** continue after failures, timeouts and missing outputs.
+Append `--timeout 3600` to limit each task to one hour. Omit it for no time
+limit. A timed-out task keeps its partial trajectory and gets status
+`timed_out`. The batch exits with code 1 after the queue finishes if any
+task failed, timed out or was incomplete. Press **Ctrl+C** to stop the queue.
+
 ### Self-hosted Codex or Claude Code
 
 Set `--model` to the exact ID served by vLLM. You can omit it when
@@ -78,8 +84,7 @@ python3 "$PWD/run_local_batch.py" "$AGENT" "$RESULTS/gemma4" \
   the model directory. Rerun the command to skip nonempty task folders.
   Omit `--runs` to write a single run directly into the supplied directory.
 - `--parallel 3` keeps up to three tasks running across all runs, with separate client
-  state, outputs and logs. The default is one. If a client fails, running
-  tasks finish and the queue stops launching new ones.
+  state, outputs and logs. The default is one.
 - `--limit` caps new sessions per run. Use `--only drc` or `--only ppa` for one suite.
 - `--base-url` defaults to `http://127.0.0.1:9888`. Set `VLLM_API_KEY` in
   the environment if required. Use a separate run directory for each model.
@@ -121,7 +126,7 @@ python3 "$PWD/run_codex.py" "$RUN" --model gpt-6.3-astra --effort xhigh
 
 This runs `codex exec` with automatic approval review and records JSONL
 events, a readable log, stderr and session status without a hook. Missing
-outputs mark a task incomplete. A CLI failure stops the batch.
+outputs mark a task incomplete.
 
 ### Options for either runner
 
@@ -240,9 +245,10 @@ a skipped check or a build failure scores zero and prevents the ORFS rerun.
 The single-task verdict includes the checker's event count or mismatch reason.
 See `"$OUT/equiv_status.txt"` and `"$OUT/equiv.log"` for the full check result.
 
-For GCD, use a PostEDA-Bench checkout with the falling-edge request fix.
-Both scorers use its testbench and require all 500 responses to match. Rerun
-older GCD results that reported an event-count mismatch before comparing scores.
+Update `POSTEDA_BENCH` before rescoring older RTL mismatches. Both scorers
+use its corrected testbenches, which drive inputs on falling clock edges
+and require all 500 GCD responses, 1,000 pipelined sums or 200 multiplier
+responses to match.
 
 Missing designs, failed reruns and incomplete final reports score zero. Budget
 time and temporary disk space for the extra runs.
