@@ -1,0 +1,15 @@
+Use the predict_ppa tool to help decide which edits are worth an OpenROAD run.
+Inspect the measured design and its targets first. Consider several distinct
+configuration or timing-constraint changes, then forecast them together before
+spending time on a flow. Treat each candidate as a separate change from the
+same measured reference. Include the full set of proposed edits in each one.
+To inspect the reference and supported fields, pass an empty candidates array.
+The default reference is the original task. To use a later finish, pass its
+WORK_HOME directory name as the reference before making further edits.
+
+Compare predicted power, effective period and die area against every target.
+Use any estimated failure or closure probabilities as uncertain guidance.
+You decide which edits to try and when to call the tool again. If you change
+the RTL or the tool cannot model a change, rely on engineering judgment and
+actual flow results. Verify the final design with a complete finish run.
+Report measured results separately from predictions.

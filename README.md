@@ -101,6 +101,105 @@ The runners check the model list before starting and never retry with a
 cloud provider. Codex needs the Responses API and Claude Code needs the
 Messages API. The model must support tool calls.
 
+### Optional PPA predictor for self-hosted sessions
+
+Codex and Claude Code can use the same session-local `predict_ppa` tool in batch
+or interactive mode. Both flags are optional. DRC sessions are unchanged.
+
+| Experiment | Launcher arguments |
+|---|---|
+| Original agent | Omit both flags |
+| Tool available | `--predictor q1fix10` |
+| Tool available with guidance | `--predictor q1fix10 --predictor-prompt FILE` |
+
+The launcher reads the extra text once and appends it to the initial user
+message. The original task files stay unchanged. The extra prompt requires a
+predictor and encourages use without forcing a call. The launcher starts a
+private stdio MCP process for each enabled PPA session. No global registration,
+listening port or other session is involved. Claude Code receives permission
+for this one MCP tool. Shell and Docker access are still controlled separately.
+
+**Requirements.** The Q1-fix10 adapter uses an existing local research
+installation. The weights, reference bank, frozen feature caches and Python
+environment are external to this repository. The inference environment needs
+the original Q1-fix10 dependencies, including Yosys and a C++ compiler. The
+adapter loads the CPU model on the first call and reuses it in that session.
+The default layout places the `dac27` and `posteda_bench_extension` checkouts
+side by side. For a different layout set `POSTEDA_RESPONSE_MODEL` to the
+response model root. Set `POSTEDA_PREDICTOR_PYTHON` to override its virtual
+environment interpreter.
+
+**Example.** Adjust the absolute paths to your installation. Use a distinct
+output root for each agent, predictor version and prompt condition. The queue
+skips nonempty task outputs.
+
+```bash
+AGENT=codex  # or claude
+export POSTEDA_RESPONSE_MODEL=/opt/research/dac27/ppa_agent/response_model
+python3 -B /opt/research/posteda_bench_extension/codex_cc_on_posteda/run_local_batch.py \
+  "$AGENT" "/opt/results/$AGENT/gemma4-q1fix10-guided" \
+  --model google/gemma-4-31B-it --only ppa --runs 1 --limit 1 \
+  --predictor q1fix10 \
+  --predictor-prompt /opt/research/posteda_bench_extension/codex_cc_on_posteda/other_special_mcps/predictor/prompt.txt \
+  --dry-run
+```
+
+Remove `--dry-run` to launch. Remove `--limit 1` for the whole suite. Claude Code
+batch still needs `--allow-bash` on an isolated runner to run Docker. For an
+interactive session use
+`/opt/research/posteda_bench_extension/codex_cc_on_posteda/run_local_interactive.py`
+without `--runs`. The same two predictor flags work there.
+
+**Tool input.** An empty `candidates` array returns the measured reference,
+editable fields and supported domains. Otherwise provide one to ten independent
+edits. Each applies to the same reference. Include the complete intended delta
+in each candidate. For example, the GCD task at
+`/opt/research/posteda_bench_extension/codex_cc_on_posteda/tasks/ppa/ppa_multi/L2/q1`
+starts at 20% core utilization.
+
+```json
+{
+  "reference": "initial",
+  "candidates": [
+    {"config": {"CORE_UTILIZATION": 35}},
+    {"config": {"CORE_UTILIZATION": 35}, "sdc": {"period": 230}}
+  ]
+}
+```
+
+- **Initial reference.** The default `initial` uses the original task RTL,
+  configuration and measured reports. A matching archived starting netlist
+  supplies the missing graph. Matching accounts for the task builder's
+  redacted flow labels. Target limits come only from the public task brief.
+- **Later reference.** After a fresh successful ORFS finish, set `reference` to
+  the direct output subdirectory name used for `WORK_HOME`, such as `orfs` or
+  `orfs2`. Keep the corresponding output configuration and sources unchanged
+  while querying it. The adapter uses that run's mapped netlist and stage reports.
+  Missing files, symlinks, inconsistent timestamps and unsupported changes cause
+  errors. Timestamps cannot prove provenance. Use a fresh directory per flow.
+- **Scope.** Q1-fix10 supports fixed RTL and modeled configuration and SDC edits.
+  It does not support Ethernet MAC or UART tasks. If the design is unsupported,
+  use measured flows. The tool does not run EDA, apply edits or affect scoring.
+- **Results.** Candidate indices start at zero. Power is in watts, delay is
+  effective period in ps, and area is die area in µm². The estimated closure
+  probability already includes flow failure risk. Treat both probabilities as
+  approximate. The task's output folder holds a `predictor.jsonl` audit log of
+  requests, results, errors and latency if the tool was called. For example,
+  a numbered Codex run could write
+  `/opt/results/codex/gemma4-q1fix10-guided/run1/ppa_multi/L2/q1/predictor.jsonl`.
+  The scorer still checks RTL and reruns the submitted design independently.
+
+**Adding a backend.** Provide a trusted adapter such as
+`/opt/research/posteda_bench_extension/codex_cc_on_posteda/other_special_mcps/predictor/backends/q1fix11.py`.
+The module name is the registry key. Implement `Predictor(root)` and
+`predict(reference, candidates, targets)` with the same result fields as
+`q1fix10`. The reference contains the assigned task, output directory and
+reference name. Targets contain `power`, `delay` and `area`, with missing
+limits set to `None`. Raise `InputError` for safe, actionable input errors.
+Once the adapter and its local weights are available, change only
+`--predictor q1fix10` to `--predictor q1fix11` and choose a fresh results
+directory. The launcher, MCP interface and prompt stay the same.
+
 ### Interactive Codex or Claude Code
 
 ```bash
@@ -275,7 +374,7 @@ The DRC and PPA summaries are saved in `"$RESULTS_DIR/final_summary_report.log"`
 and `"$RESULTS_DIR/ppa_summary.txt"` respectively.
 
 From the repository root, run
-`python3 -B -m unittest -v test_recording test_run_codex test_run_interactive test_self_hosted`
+`python3 -B -m unittest -v test_recording test_run_codex test_run_interactive test_self_hosted test_predictor`
 to check recording and session handoff with local stand-ins for both CLIs.
 Run `python3 -B -m unittest -v test_scoring` to check how scoring
 handles stale reports and failed reruns. The scoring tests use KLayout,

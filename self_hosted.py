@@ -78,6 +78,13 @@ def local_session(args, plan, runner):
 
 
 def local_command(args, kind, task, out, *, interactive):
+    instructions = prompt(task, out)
+    predictor_options = []
+    if kind == "ppa" and getattr(args, "predictor", None):
+        from other_special_mcps.predictor import CLAUDE_TOOL, client_options
+        predictor_options = client_options(args, task, out)
+        if args.predictor_guidance:
+            instructions += "\n\n" + args.predictor_guidance
     if args.agent == "codex":
         provider = ('model_providers.posteda={name="vLLM",wire_api="responses",'
                     'env_key="VLLM_API_KEY",base_url=' + json.dumps(args.base_url + "/v1") + '}')
@@ -96,11 +103,13 @@ def local_command(args, kind, task, out, *, interactive):
             cmd += ["--permission-mode", "manual"]
         else:
             allowed = "Read,Glob,Grep,Write,Edit"
+            if predictor_options:
+                allowed += "," + CLAUDE_TOOL
             if args.allow_bash:
                 allowed += ",Bash"
             cmd += ["--print", "--verbose", "--output-format", "stream-json",
                     "--permission-mode", "dontAsk", "--allowedTools", allowed]
-    return [*cmd, *agent_options(args, kind), "--add-dir", str(out), "--", prompt(task, out)]
+    return [*cmd, *predictor_options, *agent_options(args, kind), "--add-dir", str(out), "--", instructions]
 
 
 def transcript_files(agent, env):

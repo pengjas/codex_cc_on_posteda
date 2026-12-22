@@ -1,0 +1,192 @@
+"""Single-session, synchronous MCP stdio server. No model imports until a tool call."""
+from contextlib import redirect_stdout
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import importlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+import time
+import traceback
+
+if __name__ == "__main__":
+    # -I prevents importing from the task or any user-provided PYTHONPATH.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from other_special_mcps.predictor import InputError
+
+PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+TOOL = {
+    "name": "predict_ppa",
+    "description": (
+        "Forecast power (W), effective period (ps), die area (um^2) and estimated risks "
+        "without running EDA. Supply 1-10 independent edits relative to the same measured "
+        "design. For example, one candidate is {\"config\":{\"CORE_UTILIZATION\":35},"
+        "\"sdc\":{\"period\":230}}. Omit unchanged keys. Use an empty array to inspect "
+        "the measured state and supported settings. Fixed RTL only. Verify with a real flow."
+    ),
+    "inputSchema": {
+        "type": "object", "additionalProperties": False, "required": ["candidates"],
+        "properties": {
+            "reference": {
+                "type": "string", "default": "initial",
+                "description": (
+                    "Use 'initial' for the supplied task. After a fresh successful finish, "
+                    "use the direct output subdirectory name used for WORK_HOME, e.g. 'orfs' "
+                    "or 'orfs2'. Its configuration and RTL must still match that run."
+                ),
+            },
+            "candidates": {
+                "type": "array", "maxItems": 10,
+                "items": {"type": "object", "additionalProperties": False,
+                          "properties": {"config": {"type": "object"}, "sdc": {"type": "object"}}},
+            },
+        },
+    },
+    "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+}
+
+
+@dataclass(frozen=True)
+class Reference:
+    task: Path
+    output: Path
+    name: str
+
+
+def targets(task):
+    """Only the public brief supplies limits. Include the already-satisfied constraints."""
+    brief = (task / "prompt.txt").read_text(encoding="utf-8").split("## Files", 1)[0]
+    limits = dict(power=None, delay=None, area=None)
+    for line in brief.splitlines():
+        if not line.startswith(("Target ", "- Keep ")):
+            continue
+        match = re.match(r"(?:Target |\- Keep )(power|area|effective_period):?\s*<=\s*"
+                         r"(\S+)\s+(W|um\^2|ps)(?:\s|$)", line)
+        if not match:
+            raise InputError("Cannot read all target limits from the task brief.")
+        key, value, unit = match.groups()
+        if key != {"W": "power", "ps": "effective_period", "um^2": "area"}[unit]:
+            raise InputError("Inconsistent target units.")
+        key = "delay" if key == "effective_period" else key
+        if limits[key] is not None or not math.isfinite(float(value)) or float(value) <= 0:
+            raise InputError("Invalid or duplicated task limit.")
+        limits[key] = float(value)
+    if not any(limits.values()):
+        raise InputError("No PPA target found in the task brief.")
+    return limits
+
+
+def validate(args):
+    if not isinstance(args, dict) or set(args) - {"reference", "candidates"}:
+        raise InputError("Provide candidates and optionally reference.")
+    name = args.get("reference", "initial")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", name):
+        raise InputError("Use initial or a single WORK_HOME directory name.")
+    items = args.get("candidates")
+    if not isinstance(items, list) or len(items) > 10:
+        raise InputError("Supply at most 10 candidates as an array.")
+    for i, item in enumerate(items):
+        if (not isinstance(item, dict) or set(item) - {"config", "sdc"}
+                or not any(item.values()) or not all(isinstance(v, dict) for v in item.values())):
+            raise InputError(f"Candidate {i} needs config or sdc edit objects only.")
+    return name, items
+
+
+class Session:
+    def __init__(self, backend, root, task, output):
+        self.backend, self.root = backend, root
+        self.task, self.output = task, output
+        self.model = None
+
+    def call(self, params):
+        started = time.monotonic()
+        failed = False
+        args = params.get("arguments", {})
+        try:
+            if params.get("name") != TOOL["name"]:
+                raise InputError("Unknown tool.")
+            name, candidates = validate(args)
+            limits = targets(self.task)
+            if self.model is None:
+                if not re.fullmatch(r"[a-z][a-z0-9_]*", self.backend):
+                    raise InputError("Invalid predictor name.")
+                module = importlib.import_module("other_special_mcps.predictor.backends." + self.backend)
+                self.model = module.Predictor(self.root)
+            ref = Reference(self.task, self.output, name)
+            result = self.model.predict(ref, candidates, limits)
+            payload = dict(backend=self.backend, reference=name, targets=limits, **result)
+            text = json.dumps(payload, allow_nan=False)
+        except InputError as exc:
+            failed = True
+            text = str(exc)
+        except Exception:
+            # Keep paths, library exceptions and model internals out of model messages.
+            traceback.print_exc(file=sys.stderr)
+            failed = True
+            text = "Predictor unavailable for this input. Continue with the measured flow."
+        event = dict(utc=datetime.now(timezone.utc).isoformat(), backend=self.backend,
+                     elapsed_s=round(time.monotonic() - started, 4), arguments=args,
+                     error=failed, result=text if failed else json.loads(text))
+        # The result root is assigned by the launcher, outside the submitted design.
+        if self.output.resolve() != self.output:
+            raise InputError("Output directory was replaced.")
+        fd = os.open(self.output / "predictor.jsonl", os.O_WRONLY | os.O_APPEND |
+                     os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as log:
+            log.write(json.dumps(event) + "\n")
+        return {"content": [{"type": "text", "text": text}], "isError": failed}
+
+    def handle(self, msg):
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            return error(None, -32600, "Invalid request")
+        if "id" not in msg:
+            return None  # MCP notifications have no response.
+        request_id, method, params = msg["id"], msg.get("method"), msg.get("params", {})
+        if not isinstance(params, dict):
+            return error(request_id, -32602, "Invalid parameters")
+        if method == "initialize":
+            version = params.get("protocolVersion")
+            result = {"protocolVersion": version if version in PROTOCOLS else PROTOCOLS[0],
+                      "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "ppa", "version": "1.0.0"}}
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": [TOOL]}
+        elif method == "tools/call":
+            result = self.call(params)
+        else:
+            return error(request_id, -32601, "Method not found")
+        return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def error(request_id, code, text):
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": text}}
+
+
+def main():
+    for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[name] = "2"
+    session = Session(sys.argv[1], *map(Path, sys.argv[2:]))
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            reply = error(None, -32700, "Invalid JSON")
+        else:
+            try:
+                with redirect_stdout(sys.stderr):
+                    reply = session.handle(msg)
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
+                reply = error(msg.get("id"), -32603, "Predictor call failed")
+        if reply is not None:
+            print(json.dumps(reply), flush=True)
+
+
+if __name__ == "__main__":
+    main()

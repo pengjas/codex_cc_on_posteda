@@ -79,6 +79,10 @@ def parse_queue(description, *, interactive=False, local=False):
     if local and not interactive:
         parser.add_argument("--allow-bash", action="store_true",
                             help="Allow unattended Claude shell commands on an isolated runner")
+    parser.add_argument("--predictor", metavar="NAME",
+                        help="Expose a prediction tool in self-hosted PPA sessions only")
+    parser.add_argument("--predictor-prompt", type=Path, metavar="FILE",
+                        help="Append this guidance to the PPA session with --predictor")
     parser.add_argument("--effort", choices=("minimal", "low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--ppa-full-access", action="store_true",
                         help="Disable the Codex sandbox for PPA only. Use only on an isolated runner.")
@@ -107,6 +111,12 @@ def parse_queue(description, *, interactive=False, local=False):
         parser.error("--ppa-full-access is for Codex only")
     if (args.agent, args.effort) in (("codex", "max"), ("claude", "minimal")):
         parser.error(f"{args.agent} does not support --effort {args.effort}")
+    if args.predictor is not None or args.predictor_prompt:
+        from other_special_mcps.predictor import configure
+        try:
+            configure(args)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     root = args.run_dir.expanduser().resolve()
     try:
         plan, skipped = pending_tasks(root, args.only, args.limit, getattr(args, "runs", None))
@@ -114,6 +124,8 @@ def parse_queue(description, *, interactive=False, local=False):
         parser.error(str(exc))
     print(f"{len(plan)} to run, {skipped} nonempty folders skipped under {root}", flush=True)
     if args.dry_run:
+        if args.predictor:
+            print(f"PPA predictor {args.predictor}, extra prompt {args.predictor_prompt or 'off'}")
         if args.base_url:
             print(f"{args.agent} at {args.base_url} using {args.model or 'the only served model'}")
             if not interactive:
