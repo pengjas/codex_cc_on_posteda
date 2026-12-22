@@ -226,13 +226,12 @@ the verification, even for an attempt that already has a score.
 - **DRC** requires a submitted `modified.gds`. KLayout checks a snapshot with the
   original task deck or the benchmark default. The benchmark scores that same
   snapshot and its fresh report through the connectivity gate and DRC counter.
-  The output folder keeps `verified.lyrdb` and `drc_rerun.log`. Set `PARALLEL`
-  to limit concurrent DRC jobs (default 5).
+  The output folder keeps `verified.lyrdb` and `drc_rerun.log`.
 - **PPA** requires the final `config/` and `src/` directories. The scorer checks
   the RTL and runs `make finish` in the local `posteda-bench/orfs:e19b7a517`
   Docker image. It keeps `verified_6_finish.rpt`, `verified_6_report.json` and
   `orfs_rerun.log` in the output folder. The benchmark metric and scoring scripts
-  use the original targets. PPA runs are sequential and require Docker access.
+  use the original targets. PPA scoring requires Docker access.
 
 Keep the benchmark checkout and scoring scripts outside the agent's write
 access. A fresh run prevents reusing fabricated reports. It still executes
@@ -253,17 +252,24 @@ responses to match.
 Missing designs, failed reruns and incomplete final reports score zero. Budget
 time and temporary disk space for the extra runs.
 
-Pass `"$RESULTS_DIR"`, the parent of the numbered runs, to each scorer.
-Use the DRC command for DRC results and the PPA command for PPA results.
+Pass `"$RESULTS_DIR"`, the parent of the numbered runs, to either scorer.
+These examples run up to five scoring jobs at once.
 
 ```bash
-"$REPO/score_drc.sh" "$RESULTS_DIR"
-python3 "$REPO/score_ppa.py" "$RESULTS_DIR"
+"$REPO/score_drc.sh" "$RESULTS_DIR" --parallel 5
+python3 "$REPO/score_ppa.py" "$RESULTS_DIR" --parallel 5
 ```
+
+Each command has its own limit. `--parallel N` overrides the `PARALLEL`
+environment variable. With neither set, DRC uses five workers and PPA
+uses one. Each PPA worker can launch a separate ORFS container.
 
 Both take `run1/`, `run2/`, ... and report SR (and ERR or VRR) as mean +/- std
 across runs. A task with no output folder counts as a failure. To score a
 subset, append the group or level names after the results directory.
+The PPA summary includes a combined `ppa_mono` row. Each selected task
+has equal weight. A full run includes 10 area, 10 power and 15 performance
+tasks. The `overall` row counts all 75 tasks once.
 Scoring writes per-task metrics and status files into each output folder.
 The DRC and PPA summaries are saved in `"$RESULTS_DIR/final_summary_report.log"`
 and `"$RESULTS_DIR/ppa_summary.txt"` respectively.

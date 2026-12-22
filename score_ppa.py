@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rerun ORFS on submitted designs and score the fresh reports with PostEDA-Bench.
 
-    python3 score_ppa.py RESULTS_DIR [TASK_GROUP ...]
+    python3 score_ppa.py RESULTS_DIR [--parallel N] [TASK_GROUP ...]
 
 RESULTS_DIR holds run1/, run2/, ... and each run holds one output folder per task,
 at the task's path under tasks/ppa, e.g. RESULTS_DIR/run1/ppa_mono/perf/L1/q1/ with
@@ -21,8 +21,11 @@ Writes orfs_rerun.log, verified_6_finish.rpt, verified_6_report.json,
 status.txt, success.txt, vrr.txt, equiv_status.txt, equiv.log, verifier.log
 and score_info.json into each output folder, and RESULTS_DIR/ppa_summary.txt with
 SR and VRR (mean +/- population std across runs) per level, task group and overall.
+The ppa_mono row pools all selected area, power and performance tasks equally.
 Set POSTEDA_BENCH to the benchmark checkout (default: posteda-bench two folders up).
 """
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import os
@@ -183,12 +186,40 @@ def mean_std(values):
     return m, math.sqrt(sum((v - m) ** 2 for v in values) / len(values))
 
 
+def stats(results, tasks, num_runs):
+    """Weight each task equally within a run, then summarize across runs."""
+    sr, vrr = [], []
+    for i in range(1, num_runs + 1):
+        vals = [results[i, rel] for rel in tasks]
+        sr.append(sum(s for s, _ in vals) / len(vals))
+        vrr.append(sum(v for _, v in vals) / len(vals))
+    (srm, srs), (vm, vs) = mean_std(sr), mean_std(vrr)
+    return f"SR {srm:.4f} +/- {srs:.4f}   VRR {vm:.4f} +/- {vs:.4f}   ({len(tasks)} tasks)"
+
+
+def score_attempt(bench_root, run, i, rel):
+    out = run / rel
+    if not out.is_dir():
+        return 0, 0.0, "fail (no output folder)"
+    print(f"Verifying run{i}  {rel}", flush=True)
+    success, vrr, status = score_output(bench_root / rel, out)
+    (out / "success.txt").write_text(f"{success}\n")
+    (out / "vrr.txt").write_text(f"{vrr}\n")
+    (out / "status.txt").write_text(f"{rel}/run{i}: {status}\n")
+    return success, vrr, status
+
+
 def main():
-    args = sys.argv[1:]
-    if not args or args[0] in ("-h", "--help"):
-        sys.exit(__doc__)
-    res = Path(args[0]).resolve()
-    groups = args[1:] or DEFAULT_GROUPS
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("results_dir", type=Path)
+    parser.add_argument("groups", nargs="*", metavar="TASK_GROUP")
+    parser.add_argument("--parallel", metavar="N", default=os.environ.get("PARALLEL") or "1",
+                        help="Maximum concurrent scoring jobs across all runs (overrides PARALLEL, default 1)")
+    args = parser.parse_intermixed_args()
+    if not re.fullmatch(r"[1-9][0-9]*", args.parallel):
+        parser.error("--parallel or PARALLEL must be a positive integer")
+    res = args.results_dir.resolve()
+    groups = args.groups or DEFAULT_GROUPS
     bench_root = BENCH / "benchmark" / "ppa_bench"
     if not bench_root.is_dir():
         sys.exit(f"No PostEDA-Bench checkout at {BENCH} (set POSTEDA_BENCH)")
@@ -198,50 +229,46 @@ def main():
     if not runs:
         sys.exit(f"No run1/ folder in {res}")
 
-    tasks = []   # (group, level, relative path)
+    by_group = {}
     for g in groups:
-        for t in sorted((p for p in (bench_root / g).rglob("q*") if (p / "info.json").is_file()), key=natural):
-            rel = t.relative_to(bench_root)
-            tasks.append((g, str(rel.parent), rel))
-    if not tasks:
-        sys.exit(f"No tasks in groups {groups}")
+        by_group[g] = sorted((p.relative_to(bench_root) for p in (bench_root / g).rglob("q*")
+                              if (p / "info.json").is_file()), key=natural)
+        if not by_group[g]:
+            sys.exit(f"No tasks in group {g}")
+    # Overlapping group filters must not rerun a design or double-count its score.
+    tasks = list(dict.fromkeys(rel for group in by_group.values() for rel in group))
+    mono = [rel for rel in tasks if rel.parts[0] == "ppa_mono"]
+    if mono:
+        by_group["ppa_mono"] = mono
 
     results = {}   # (run index, rel) -> (success, vrr)
-    lines = []
-    for i, run in enumerate(runs, 1):
-        for g, level, rel in tasks:
-            out = run / rel
-            if out.is_dir():
-                print(f"Verifying run{i}  {rel}", flush=True)
-                success, vrr, status = score_output(bench_root / rel, out)
-                (out / "success.txt").write_text(f"{success}\n")
-                (out / "vrr.txt").write_text(f"{vrr}\n")
-                (out / "status.txt").write_text(f"{rel}/run{i}: {status}\n")
-            else:
-                success, vrr, status = 0, 0.0, "fail (no output folder)"
-            results[(i, rel)] = (success, vrr)
-            lines.append(f"run{i}  {rel}: {status} (vrr {vrr:.4f})")
-            print(lines[-1], flush=True)
-
-    def stats(select):
-        sr, vrr = [], []
-        for i in range(1, len(runs) + 1):
-            vals = [results[(i, rel)] for g, level, rel in tasks if select(g, level)]
-            sr.append(sum(s for s, _ in vals) / len(vals))
-            vrr.append(sum(v for _, v in vals) / len(vals))
-        (srm, srs), (vm, vs) = mean_std(sr), mean_std(vrr)
-        n = sum(1 for g, level, _ in tasks if select(g, level))
-        return f"SR {srm:.4f} +/- {srs:.4f}   VRR {vm:.4f} +/- {vs:.4f}   ({n} tasks)"
+    lines = {}
+    # Each attempt owns its output directory and a separate verification workspace.
+    # Report progress as jobs finish, but save attempts in submission order.
+    with ThreadPoolExecutor(max_workers=int(args.parallel)) as pool:
+        jobs = {pool.submit(score_attempt, bench_root, run, i, rel): (i, rel)
+                for i, run in enumerate(runs, 1) for rel in tasks}
+        try:
+            for job in as_completed(jobs):
+                i, rel = jobs[job]
+                success, vrr, status = job.result()
+                results[i, rel] = success, vrr
+                lines[i, rel] = f"run{i}  {rel}: {status} (vrr {vrr:.4f})"
+                print(lines[i, rel], flush=True)
+        finally:
+            for job in jobs:
+                job.cancel()
 
     summary = [f"PPA results in {res}: {len(runs)} run(s), {len(tasks)} tasks per run", ""]
     summary.append("Per level:")
-    for level in sorted({level for _, level, _ in tasks}, key=natural):
-        summary.append(f"  {level:22s} {stats(lambda g, l, level=level: l == level)}")
+    for level in sorted({rel.parent for rel in tasks}, key=natural):
+        selected = [rel for rel in tasks if rel.parent == level]
+        summary.append(f"  {str(level):22s} {stats(results, selected, len(runs))}")
     summary.append("Per task group:")
-    for g in groups:
-        summary.append(f"  {g:22s} {stats(lambda gg, l, g=g: gg == g)}")
-    summary.append(f"  {'overall':22s} {stats(lambda g, l: True)}")
-    summary += ["", "Attempts:"] + ["  " + l for l in lines]
+    for g, selected in by_group.items():
+        summary.append(f"  {g:22s} {stats(results, selected, len(runs))}")
+    summary.append(f"  {'overall':22s} {stats(results, tasks, len(runs))}")
+    summary += ["", "Attempts:"] + ["  " + lines[key] for key in jobs.values()]
     (res / "ppa_summary.txt").write_text("\n".join(summary) + "\n")
     print("\n" + "\n".join(summary[:summary.index("Attempts:") - 1]))
     print(f"\nSummary: {res / 'ppa_summary.txt'}")

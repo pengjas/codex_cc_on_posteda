@@ -2,7 +2,7 @@
 # Score DRC outputs with PostEDA-Bench's own scoring: eval/eval_drc_sr.sh --rescore,
 # the connectivity gate plus fresh KLayout results from each submitted layout.
 #
-#   ./score_drc.sh RESULTS_DIR [TASK_GROUP ...]
+#   ./score_drc.sh RESULTS_DIR [--parallel N] [TASK_GROUP ...]
 #
 # RESULTS_DIR holds run1/, run2/, ... and each run holds one output folder per task,
 # at the task's path under tasks/drc, e.g. RESULTS_DIR/run1/drc_essential/L1/q1/
@@ -11,15 +11,32 @@
 #
 # Writes success.txt, err.txt, status.txt and the gate's files into each output
 # folder, and RESULTS_DIR/final_summary_report.log. Set POSTEDA_BENCH to the
-# benchmark checkout (default: posteda-bench two folders up) and PARALLEL to the
-# number of outputs scored at once (default 5). Needs klayout, python3, jq and bc.
+# benchmark checkout (default: posteda-bench two folders up). --parallel N limits
+# concurrent jobs and overrides PARALLEL (default 5). Needs klayout, python3, jq and bc.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BENCH="$(realpath "${POSTEDA_BENCH:-$HERE/../../posteda-bench}")"
-[ $# -ge 1 ] || { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
-RES="$(realpath "$1")"; shift
-TASK_GROUP_LIST=("$@")
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
+parallel=${PARALLEL:-5}
+args=()
+while (( $# )); do
+    case "$1" in
+        --parallel)
+            (( $# >= 2 )) || { echo "Missing value for --parallel" >&2; exit 2; }
+            parallel="$2"; shift ;;
+        --parallel=*) parallel="${1#*=}" ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; args+=("$@"); break ;;
+        -*) echo "Unknown option: $1" >&2; exit 2 ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+[[ "$parallel" =~ ^[1-9][0-9]*$ ]] || { echo "--parallel or PARALLEL must be a positive integer" >&2; exit 2; }
+(( ${#args[@]} )) || { usage >&2; exit 1; }
+RES="$(realpath "${args[0]}")"
+TASK_GROUP_LIST=("${args[@]:1}")
 [ ${#TASK_GROUP_LIST[@]} -gt 0 ] || TASK_GROUP_LIST=(drc_essential drc_reasoning)
 
 [ -x "$BENCH/eval/eval_drc_sr.sh" ] || { echo "No PostEDA-Bench checkout at $BENCH (set POSTEDA_BENCH)" >&2; exit 1; }
@@ -35,8 +52,6 @@ while [ -d "$RES/run$((num_runs + 1))" ]; do num_runs=$((num_runs + 1)); done
 stage="$(mktemp -d "${TMPDIR:-/tmp}/score_drc_XXXXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
 root="$BENCH/benchmark/drc_bench"
-parallel=${PARALLEL:-5}
-[[ "$parallel" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid PARALLEL" >&2; exit 1; }
 
 rerun_drc() {
     local attempt="$1" run="${1%%/*}" rel="${1#*/}"

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -32,6 +33,94 @@ class FinalDesignTests(unittest.TestCase):
 
     def check_equiv(self, out, status, rc, *extra):
         self.check_single(out, status, rc, "--equiv-only", *extra)
+
+    def test_parallel_ppa_scoring(self):
+        results = self.root / "results"
+        group = "ppa_multi/L1"
+        for q in ("q1", "q2", "q10"):
+            task = self.root / "benchmark/ppa_bench" / group / q
+            task.mkdir(parents=True)
+            (task / "info.json").write_text("{}")
+            for run in ("run1", "run2"):
+                (results / run / group / q).mkdir(parents=True)
+
+        def report(workers, *options):
+            # Each run has only three tasks, so five workers must span both runs.
+            barrier = threading.Barrier(workers, timeout=10)
+            lock = threading.Lock()
+            seen = set()
+            active = peak = 0
+
+            def score(task, out):
+                nonlocal active, peak
+                with lock:
+                    self.assertNotIn(out, seen)
+                    seen.add(out)
+                    active += 1
+                    peak = max(peak, active)
+                    first_wave = len(seen) <= workers
+                if first_wave:
+                    barrier.wait()
+                with lock:
+                    active -= 1
+                return (0, 0.0, "fail") if task.name == "q2" else (1, 1.0, "success")
+
+            with patch.object(score_ppa, "BENCH", self.root), \
+                    patch.object(score_ppa, "score_output", side_effect=score), \
+                    patch.object(sys, "argv", ["score_ppa.py", str(results), group, *options]), \
+                    patch("builtins.print"):
+                score_ppa.main()
+            self.assertEqual(len(seen), 6)
+            self.assertEqual(peak, workers)
+            return (results / "ppa_summary.txt").read_text()
+
+        with patch.dict(os.environ, PARALLEL="2"):
+            serial = report(1, "--parallel", "1")
+            self.assertEqual(report(2), serial)
+            self.assertEqual(report(5, "--parallel", "5"), serial)
+        self.assertEqual((results / "run2" / group / "q2/success.txt").read_text(), "0\n")
+
+    def test_invalid_parallelism(self):
+        for name, executable in (("score_drc.sh", "bash"), ("score_ppa.py", sys.executable)):
+            for value in ("0", "-1", "1.5"):
+                with self.subTest(name=name, value=value):
+                    run = subprocess.run([executable, Path(__file__).with_name(name), self.root,
+                                          "--parallel", value], text=True, capture_output=True)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn("positive integer", run.stderr)
+
+    def test_ppa_mono_aggregate(self):
+        results = self.root / "results"
+        bench = self.root / "benchmark/ppa_bench"
+        tasks = ("ppa_mono/area/L1/q1", "ppa_mono/power/L1/q1",
+                 "ppa_mono/perf/L1/q1", "ppa_mono/perf/L2/q1", "ppa_multi/L1/q1")
+        for rel in tasks:
+            (bench / rel).mkdir(parents=True)
+            (bench / rel / "info.json").write_text("{}")
+            (results / "run1" / rel).mkdir(parents=True)
+        (results / "run2").mkdir()  # Every missing output scores zero.
+
+        def score(task, out):
+            return (1, 1.0, "success") if "perf" in task.parts else (0, 0.5, "fail")
+
+        def report(*groups):
+            with patch.object(score_ppa, "BENCH", self.root), \
+                    patch.object(score_ppa, "score_output", side_effect=score) as verify, \
+                    patch.object(sys, "argv", ["score_ppa.py", str(results), *groups]), \
+                    patch("builtins.print"):
+                score_ppa.main()
+            return (results / "ppa_summary.txt").read_text(), verify.call_count
+
+        text, calls = report()
+        self.assertEqual(calls, 5)
+        self.assertRegex(text, r"ppa_mono +SR 0\.2500 \+/- 0\.2500 +VRR 0\.3750 \+/- 0\.3750 +\(4 tasks\)")
+        self.assertRegex(text, r"overall +SR 0\.2000 .*\(5 tasks\)")
+        self.assertRegex(text, r"ppa_mono/perf +SR 0\.5000")
+        text, calls = report("ppa_mono", "ppa_mono/area")
+        self.assertEqual(calls, 4)
+        self.assertEqual(len(re.findall(r"ppa_mono +SR", text)), 1)
+        self.assertRegex(text, r"ppa_mono +SR 0\.2500 .*\(4 tasks\)")
+        self.assertNotIn("ppa_mono", report("ppa_multi")[0])
 
     def test_single_drc_scores_the_new_report(self):
         rel = "drc_essential/L1/q1"
@@ -187,8 +276,11 @@ endmodule""", 1)
             (out / q / "report.lyrdb").write_text(clean)
             (out / q / "success.txt").write_text("1\n")
         shutil.copyfile(task / "top_cell.gds", out / "q1/modified.gds")
-        subprocess.run(["bash", str(Path(__file__).with_name("score_drc.sh")), str(self.root), level],
-                       check=True, env=dict(os.environ, TERM="xterm"), stdout=subprocess.DEVNULL)
+        run = subprocess.run(["bash", Path(__file__).with_name("score_drc.sh"), self.root,
+                              "--parallel", "2", level], check=True,
+                             env=dict(os.environ, TERM="xterm", PARALLEL="1"),
+                             stdout=subprocess.PIPE, text=True)
+        self.assertIn("Max parallel agents: 2", run.stdout)
         self.assertIn("<item>", (out / "q1/verified.lyrdb").read_text())
         self.assertEqual((out / "q1/report.lyrdb").read_text(), clean)
         self.assertIn("missing", (out / "q2/status.txt").read_text())
