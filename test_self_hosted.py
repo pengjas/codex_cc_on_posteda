@@ -53,24 +53,16 @@ if os.getenv("PARALLEL_TEST"):
     (home / "state").touch(exist_ok=False)  # Fail on accidentally shared client state.
     (out / "client").write_text(str(home))
     (out / "start").write_text(str(time.monotonic_ns()))
-    deadline = time.monotonic() + 8
-    def wait_for(condition):
-        while not condition():
-            assert time.monotonic() < deadline, "parallel task did not start"
-            time.sleep(.01)
-    wait_for(lambda: len(list(out.parent.glob("*/start"))) >= 3)
+    # A session must not be able to coordinate via another task's files.
+    assert not list(p for p in out.parent.glob("*/start") if p.parent != out)
     if os.environ["PARALLEL_TEST"] == "interrupt":
         time.sleep(10)
-    elif os.environ["PARALLEL_TEST"] == "timeout":
-        if out.name == "q1":
-            time.sleep(10)
-    elif os.environ["PARALLEL_TEST"] == "fail":
-        if out.name == "q1":
-            sys.exit(1)
-        wait_for(lambda: (out.parent / "q1/codex-status.json").exists())
-    elif out.name in ("q2", "q3"):
-        # A new task must start before the whole first group is finished.
-        wait_for(lambda: (out.parent / "q4/start").exists())
+    elif os.environ["PARALLEL_TEST"] == "timeout" and out.name == "q1":
+        time.sleep(10)
+    elif os.environ["PARALLEL_TEST"] == "fail" and out.name == "q1":
+        sys.exit(1)
+    elif os.environ["PARALLEL_TEST"] == "refill":
+        time.sleep(1 if out.name in ("q2", "q3") else .25)
     print(json.dumps(dict(type="task_marker", name=out.name)))
     (out / "end").write_text(str(time.monotonic_ns()))
 if agent=="codex":
@@ -169,7 +161,7 @@ class LocalTests(unittest.TestCase):
                     self.assertEqual(status["task"], str(task))
                     raw = (out / f"trajectory-{agent}.jsonl").read_text()
                     self.assertEqual(json.loads(raw.splitlines()[0])["name"], task.name)
-                    self.assertIn(str(task), (out / f"trajectory-{agent}.log").read_text())
+                    self.assertNotIn(str(task), (out / f"trajectory-{agent}.log").read_text())
                     homes.add((out / "client").read_text())
                     events.extend((int((out / name).read_text()), change)
                                   for name, change in (("start", 1), ("end", -1)))
@@ -179,6 +171,8 @@ class LocalTests(unittest.TestCase):
                     running += change
                     peak = max(peak, running)
                 self.assertEqual(peak, 3)
+                self.assertLess(int((self.out / "q4/start").read_text()),
+                                int((self.out / "q2/end").read_text()))
 
     def test_parallel_queue_continues_after_failures_and_timeouts(self):
         for agent, case, state in (("codex", "fail", "failed"), ("claude", "timeout", "timed_out")):
@@ -210,6 +204,7 @@ class LocalTests(unittest.TestCase):
     def test_numbered_runs_and_resume(self):
         rel = Path("drc_essential/L1/q1")
         (self.task / "drc" / rel).mkdir(parents=True)
+        (self.task / "drc" / rel / "prompt.txt").write_text("test")
         for agent, workers in (("codex", "3"), ("claude", "1")):
             root = self.out / agent / "gemma4"
             argv = ["runner", agent, str(root), "--runs", "3", "--parallel", workers,

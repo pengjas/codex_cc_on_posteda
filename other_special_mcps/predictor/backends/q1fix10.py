@@ -16,7 +16,7 @@ NETLIST = "results/1_2_yosys.v"
 
 def checked(path):
     if path.resolve() != path or not path.is_file():
-        raise InputError("Missing or linked input. Use the original task or a fresh complete finish.")
+        raise InputError("The selected reference has a missing or linked input.")
     return path
 
 
@@ -69,9 +69,9 @@ def snapshot(ref, dest):
         if rel == NETLIST:
             synthesized = src.stat().st_mtime_ns
         elif src.stat().st_mtime_ns < synthesized:
-            raise InputError("Stale reports. Use a fresh finish directory.")
+            raise InputError("The selected reports predate the synthesized netlist.")
     if any(src.stat().st_mtime_ns > synthesized for src in paths.values()):
-        raise InputError("Inputs changed since synthesis. Use a fresh finish or the initial reference.")
+        raise InputError("The selected configuration or sources changed since synthesis.")
 
 
 def match_start(bank, hashes, mk, fingerprint):
@@ -84,14 +84,28 @@ def match_start(bank, hashes, mk, fingerprint):
             entry = bank.get(fingerprint(probe))
             if entry is not None:
                 return entry
-    raise InputError("Unsupported or changed starting circuit. Continue with measured flows.")
+    raise InputError("Unsupported or changed starting circuit.")
+
+
+def register_uart(model, initial_key, initial_snapshot):
+    # The optional supplement is separate from the frozen evaluation bank.
+    if not hasattr(model, "register_uart"):
+        raise InputError("UART starting reference unavailable.")
+    uart = model.register_uart()
+    if initial_key != uart["key"] or (initial_snapshot is not None and any(
+            hashlib.sha256((initial_snapshot / k).read_bytes()).hexdigest() != uart["reports"][k] for k in REPORTS)):
+        raise InputError("UART inputs differ from the verified starting reference.")
 
 
 class Predictor:
     def __init__(self, root):
         sys.path.insert(0, str(root / "full_guided_q1fix10"))
         from predict import Live
-        self.model = Live()
+        if (root / "q1fix10_uart/reference.json").is_file() and (root / "q1fix10_uart/live_uart.py").is_file():
+            from q1fix10_uart.live_uart import UARTLive
+            self.model = UARTLive()
+        else:
+            self.model = Live()
 
     def predict(self, reference, candidates, targets):
         from bank import fingerprint, sha
@@ -113,6 +127,8 @@ class Predictor:
             if not first:
                 self.check_context(initial_doc, doc, initial, hashes)
             initial_key = fingerprint(initial)
+            if initial_doc.top == "uart":
+                register_uart(self.model, initial_key, base if first else None)
             starts = self.model.bank["starting"]
             if initial_key not in starts:
                 starts[initial_key] = match_start(starts, initial, initial_doc.mk_path, fingerprint)
@@ -141,7 +157,7 @@ class Predictor:
     def check_context(original, current, initial, hashes):
         src = {k: p for k, p in initial.items() if k.startswith("src/")}
         if src != {k: h for k, h in hashes.items() if k.startswith("src/")}:
-            raise InputError("Cannot predict RTL changes. Use measured flows.")
+            raise InputError("Cannot predict RTL changes.")
 
         def fixed(doc):
             return {k: v[1] for k, v in doc.assignments.items() if k not in doc.state["config"]}

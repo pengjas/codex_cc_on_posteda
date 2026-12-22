@@ -31,7 +31,8 @@ class Predictor:
         self.calls = 0
     def predict(self, reference, candidates, targets):
         self.calls += 1
-        return {'calls': self.calls, 'predictions': [{'index': i, 'delay': 210} for i in range(len(candidates))]}
+        return {'calls': self.calls, 'received_reference': reference.name,
+                'predictions': [{'index': i, 'delay': 210} for i in range(len(candidates))]}
 """
 
 
@@ -112,9 +113,10 @@ class Integration(unittest.TestCase):
             ("initialize", {"protocolVersion": "2025-06-18"}),
             ("notifications/initialized", {}), ("tools/list", {}), ("ping", {}),
             ("tools/call", {"name": "predict_ppa", "arguments": {"candidates": [{"sdc": {"period": 210}}]}}),
-            ("tools/call", {"name": "predict_ppa", "arguments": {"candidates": []}}),
+            ("tools/call", {"name": "predict_ppa", "arguments": {"candidates": [], "reference": "orfs2"}}),
             ("tools/call", {"name": "predict_ppa", "arguments": {"candidates": [], "reference": "../x"}}),
             ("tools/call", {"name": "predict_ppa", "arguments": {"candidates": [], "targets": {}}}),
+            ("tools/call", {"name": "predict_ppa", "arguments": {"candidates": []}}),
         ]
         messages = [dict(jsonrpc="2.0", method=k, params=p, **({} if i == 1 else {"id": i}))
                     for i, (k, p) in enumerate(calls)]
@@ -124,14 +126,28 @@ class Integration(unittest.TestCase):
         replies = {x["id"]: x["result"] for x in map(json.loads, run.stdout.splitlines())}
         self.assertNotIn(1, replies)
         self.assertEqual(replies[2]["tools"][0]["name"], "predict_ppa")
+        description = replies[2]["tools"][0]["description"]
+        self.assertIn("model estimates", description)
+        self.assertIn("does not run EDA", description)
+        self.assertIn("WORK_HOME", description)
+        self.assertNotIn("Verify with a real flow", description)
         self.assertEqual(replies[3], {})
         one = json.loads(replies[4]["content"][0]["text"])
         self.assertEqual(one["backend"], "sample")
         self.assertEqual(one["targets"], {"power": .00195, "delay": 240.6, "area": 304})
+        for i, expected in [(4, "initial"), (5, "orfs2"), (8, "initial")]:
+            result = json.loads(replies[i]["content"][0]["text"])
+            self.assertEqual(result["reference"], expected)
+            self.assertEqual(result["received_reference"], expected)
         self.assertEqual(json.loads(replies[5]["content"][0]["text"])["calls"], 2)
         self.assertTrue(replies[6]["isError"] and replies[7]["isError"])
         log = [json.loads(l) for l in (self.out / "predictor.jsonl").read_text().splitlines()]
-        self.assertEqual([v["error"] for v in log], [False, False, True, True])
+        self.assertEqual([v["error"] for v in log], [False, False, True, True, False])
+
+    def test_reference_is_a_single_task_local_name(self):
+        for name in (str(self.out), "nested/orfs2", "..", "", None):
+            with self.subTest(name=name), self.assertRaises(predictor.InputError):
+                server.validate({"reference": name, "candidates": []})
 
     def test_malformed_edits(self):
         for v in [[{}], [{"config": "x"}], [{"rtl": 1}], [{"sdc": {"period": 200}}] * 11]:
@@ -158,6 +174,32 @@ class Integration(unittest.TestCase):
         (self.task / "prompt.txt").write_text("Target area: <= 89 um^2\n- Keep power <= 5 mW")
         with self.assertRaises(predictor.InputError):
             server.targets(self.task)
+
+    def test_uart_requires_matching_inputs_and_initial_reports(self):
+        manifest = {"key": "known", "reports": {}}
+        for name in q1fix10.REPORTS:
+            path = self.task / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(name.encode())
+            manifest["reports"][name] = hashlib.sha256(name.encode()).hexdigest()
+
+        class Supplement:
+            def register_uart(self):
+                return manifest
+
+        model = Supplement()
+        q1fix10.register_uart(model, "known", self.task)
+        with self.assertRaises(predictor.InputError):
+            q1fix10.register_uart(object(), "known", self.task)
+        with self.assertRaises(predictor.InputError):
+            q1fix10.register_uart(model, "changed", self.task)
+        (self.task / q1fix10.REPORTS[0]).write_text("changed")
+        with self.assertRaises(predictor.InputError):
+            q1fix10.register_uart(model, "known", self.task)
+        # Later finishes supply their own reports, keeping the original input key.
+        q1fix10.register_uart(model, "known", None)
+        with self.assertRaises(predictor.InputError):
+            q1fix10.register_uart(model, "changed", None)
 
     def test_later_reference_requires_matching_artifacts(self):
         for folder in ["config", "src"]:

@@ -41,11 +41,20 @@ def configure(args):
         args.predictor_guidance = text
 
 
-def client_options(args, task, out):
+def server_command(args, task, out):
     """The server gets its task boundaries from the launcher, never from tool arguments."""
     command = args.predictor_python
     argv = ["-I", "-B", str(HERE / "server.py"), args.predictor,
             str(args.response_model), str(task), str(out)]
+    return [command, *argv]
+
+
+def client_options(args, task, out, *, isolated=False):
+    if isolated:
+        from session_tools import RELAY
+        command, argv = "/usr/bin/python3", ["-I", "-B", RELAY]
+    else:
+        command, *argv = server_command(args, task, out)
     if args.agent == "codex":
         # One TOML value. No user or repository configuration files are written.
         config = ("mcp_servers.ppa={command=" + json.dumps(command, ensure_ascii=False)

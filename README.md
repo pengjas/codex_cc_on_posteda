@@ -52,8 +52,24 @@ from any ORFS checkout that has the commit:
 ## Run a queue of tasks
 
 Choose a self-hosted run below or sign in to your CLI for a hosted run.
-Each task starts a fresh session in its own directory with the task prompt
-and a separate output folder. Both runners skip nonempty task folders.
+All four runners require Linux, Bubblewrap (`bwrap`) and working unprivileged
+user namespaces. They skip nonempty task outputs and refuse to launch an
+agent if isolation fails.
+
+Each DRC or PPA session gets a fresh copy of the task from Git `HEAD`.
+Commit intended task changes before running. Local edits and untracked
+files stay out of the copy. A standalone export without Git uses its
+provided input files. The agent can create scratch files alongside the
+read-only inputs. Only the assigned output directory persists. The
+original checkout, other tasks, host Docker socket and other results are
+outside the mounted filesystem. The client retains network access for
+model calls. Keep benchmark files private from network services too.
+
+PPA sessions use a private Docker command that accepts the pinned ORFS
+image and the assigned output mount in the task instructions. Containers
+have no network access. Container names and listing, logs, wait, stop
+and cleanup operations are scoped to the session. Exiting the session
+stops its remaining containers. OpenROAD has no separate runner timeout.
 
 **Unattended runs** continue after failures, timeouts and missing outputs.
 Append `--timeout 3600` to limit each task to one hour. Omit it for no time
@@ -90,12 +106,13 @@ python3 "$PWD/run_local_batch.py" "$AGENT" "$RESULTS/gemma4" \
   the environment if required. Use a separate run directory for each model.
 - **Claude Code batch** needs `--allow-bash` to run KLayout and Docker.
   This permits shell commands without confirmation. Use an isolated runner.
-- **Codex batch** uses workspace-write with approval requests denied. Use
-  `--ppa-full-access` only on an isolated machine if Docker needs it.
+- **Codex** should use `--ppa-full-access` for PPA on this host. The
+  default inner sandbox blocks the private Docker socket. The outer
+  filesystem restrictions still apply. DRC permissions stay unchanged.
 
 Both modes save raw JSONL and readable trajectory logs in each task's
-output folder. Interactive runs use temporary client settings, so you may
-see setup or trust prompts once per queue. Exit normally to export the
+output folder. Each session has private client settings, so interactive
+setup or trust prompts may repeat. Exit normally to export the
 transcript. Batch runs stream events and also save stderr and status.
 The runners check the model list before starting and never retry with a
 cloud provider. Codex needs the Responses API and Claude Code needs the
@@ -115,8 +132,11 @@ or interactive mode. Both flags are optional. DRC sessions are unchanged.
 The launcher reads the extra text once and appends it to the initial user
 message. The original task files stay unchanged. The extra prompt requires a
 predictor and encourages use without forcing a call. The launcher starts a
-private stdio MCP process for each enabled PPA session. No global registration,
-listening port or other session is involved. Claude Code receives permission
+private stdio MCP process for each enabled PPA session. A private Unix
+socket connects it to the client. The launcher fixes the initial reference
+to the isolated copy and later references to that task's output. The
+model installation stays outside the agent workspace. Codex sets a
+900-second timeout per prediction. No global registration is needed. Claude Code receives permission
 for this one MCP tool. Shell and Docker access are still controlled separately.
 
 **Requirements.** The Q1-fix10 adapter uses an existing local research
@@ -144,8 +164,8 @@ python3 -B /opt/research/posteda_bench_extension/codex_cc_on_posteda/run_local_b
   --dry-run
 ```
 
-Remove `--dry-run` to launch. Remove `--limit 1` for the whole suite. Claude Code
-batch still needs `--allow-bash` on an isolated runner to run Docker. For an
+Replace `--dry-run` with `--ppa-full-access` for Codex or `--allow-bash`
+for Claude Code. Remove `--limit 1` for the whole suite. For an
 interactive session use
 `/opt/research/posteda_bench_extension/codex_cc_on_posteda/run_local_interactive.py`
 without `--runs`. The same two predictor flags work there.
@@ -178,8 +198,12 @@ starts at 20% core utilization.
   Missing files, symlinks, inconsistent timestamps and unsupported changes cause
   errors. Timestamps cannot prove provenance. Use a fresh directory per flow.
 - **Scope.** Q1-fix10 supports fixed RTL and modeled configuration and SDC edits.
-  It does not support Ethernet MAC or UART tasks. If the design is unsupported,
-  use measured flows. The tool does not run EDA, apply edits or affect scoring.
+  UART uses a separate, precomputed 8-bit reference installed under
+  `/opt/research/dac27/ppa_agent/response_model/q1fix10_uart` in the example layout.
+  The initial inputs and reports must match that reference. Later UART finishes
+  use their own netlists and reports. Ethernet MAC remains unsupported.
+  If a reference is unavailable, use measured flows. The tool does not run EDA,
+  apply edits or affect scoring.
 - **Results.** Candidate indices start at zero. Power is in watts, delay is
   effective period in ps, and area is die area in µm². The estimated closure
   probability already includes flow failure risk. Treat both probabilities as
@@ -234,9 +258,8 @@ outputs mark a task incomplete.
   `--only ppa_multi/L2/q8`.
 - Omit `--model` and `--effort` to use your interactive CLI defaults.
   For Codex, append `--model gpt-6.3-astra --effort xhigh` to select them explicitly.
-- If Codex needs unrestricted Docker access, append `--ppa-full-access`
-  **only on an isolated machine**. This disables the sandbox for PPA
-  sessions. DRC permissions stay unchanged.
+- For Codex PPA, append `--ppa-full-access` to allow the private Docker
+  command inside the isolated workspace.
 
 Use a new run directory to retry a nonempty task. Run scoring separately.
 
@@ -250,40 +273,23 @@ launch automatically. No global hook configuration is needed.
 install -Dm700 "$PWD/posteda-record" "$HOME/.local/bin/posteda-record"
 ```
 
-**Run a task.** Paste this block into Bash from the repository root.
-`RESULTS_ROOT` defaults to a sibling of the repo. Change it to any writable
-absolute directory, including one on another drive.
+**Run a task.** Use the interactive runner from the repository root.
+It loads the installed recorder or its bundled copy, passes `--add-dir`
+and launches the agent inside an isolated copy. Starting a CLI or
+standalone recorder directly in a source directory provides no isolation.
 
 ```bash
 REPO="$PWD"
-RESULTS_ROOT="$(dirname "$REPO")/codex_cc_results"
-AGENT=codex                 # or claude
-LABEL=astra_6_3_xhigh       # folder name only
-TASK="$REPO/tasks/drc/drc_essential/L1/q1"
-
-RESULTS_DIR="$RESULTS_ROOT/$AGENT/$LABEL"
-OUT="$RESULTS_DIR/run1/${TASK#*/tasks/*/}"
-PROMPT="Read $TASK/prompt.txt and solve the task. Save all outputs in $OUT"
-REC="$HOME/.local/bin/posteda-record"
-(cd "$TASK" && "$REC" "$AGENT" "$OUT" -- -- "$PROMPT")
+AGENT=codex                  # or claude
+RUN="$(dirname "$REPO")/codex_cc_results/$AGENT/astra_6_3_xhigh/run1"
+TASK=drc_essential/L1/q1     # or ppa_mono/perf/L1/q1
+OUT="$RUN/$TASK"
+python3 "$REPO/run_interactive.py" "$AGENT" "$RUN" --only "$TASK"
 ```
 
-The launcher creates `"$OUT"` and passes `--add-dir` for you. If prompted,
-approve that directory. In Codex, use `/hooks` to review and trust the
-`posteda-record --save` hook.
-
-**PPA with Docker.** Set `TASK="$REPO/tasks/ppa/ppa_mono/perf/L1/q1"` above.
-If the Codex sandbox blocks Docker, you can replace the last line with the
-command below in an isolated environment. It disables sandbox restrictions
-for the whole session. Writing to an external directory only needs `--add-dir`.
-
-```bash
-(cd "$TASK" && "$REC" codex "$OUT" --sandbox danger-full-access -- "$PROMPT")
-```
-
-Type **`/exit`** to save the readable log (`"$OUT"/trajectory-*.log`) and
-original transcript (`"$OUT"/trajectory-*.jsonl`). Use `run2`, `run3`, etc.
-for subsequent attempts.
+For Codex PPA, append `--ppa-full-access`. Approve the output and trust
+the SessionEnd hook if prompted. Type `/exit` to save the transcript and
+readable log under `"$OUT"`. Choose a fresh run directory to retry.
 
 ## Evaluate one task
 
@@ -374,7 +380,7 @@ The DRC and PPA summaries are saved in `"$RESULTS_DIR/final_summary_report.log"`
 and `"$RESULTS_DIR/ppa_summary.txt"` respectively.
 
 From the repository root, run
-`python3 -B -m unittest -v test_recording test_run_codex test_run_interactive test_self_hosted test_predictor`
+`python3 -B -m unittest -v test_recording test_run_codex test_run_interactive test_self_hosted test_predictor test_task_workspace`
 to check recording and session handoff with local stand-ins for both CLIs.
 Run `python3 -B -m unittest -v test_scoring` to check how scoring
 handles stale reports and failed reruns. The scoring tests use KLayout,

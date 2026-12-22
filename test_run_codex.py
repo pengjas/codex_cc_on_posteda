@@ -18,7 +18,7 @@ class BatchTests(unittest.TestCase):
         self.repo = root / "test checkout"
         self.repo.mkdir()
         self.run = root / "external results" / "run1"
-        for file in ("run_codex.py", "create_output_dirs.py", "task_queue.py"):
+        for file in ("run_codex.py", "create_output_dirs.py", "task_queue.py", "task_workspace.py", "session_tools.py"):
             shutil.copy(Path(__file__).with_name(file), self.repo)
         self.tasks = ("drc/drc_essential/L1/q1", "drc/drc_essential/L1/q10",
                       "drc/drc_essential/L1/q2", "ppa/ppa_multi/L2/q8",

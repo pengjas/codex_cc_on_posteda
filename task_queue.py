@@ -85,7 +85,7 @@ def parse_queue(description, *, interactive=False, local=False):
                         help="Append this guidance to the PPA session with --predictor")
     parser.add_argument("--effort", choices=("minimal", "low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--ppa-full-access", action="store_true",
-                        help="Disable the Codex sandbox for PPA only. Use only on an isolated runner.")
+                        help="Relax the inner Codex sandbox for PPA. The outer task sandbox stays active.")
     parser.add_argument("--dry-run", action="store_true", help="Preview tasks without launching sessions")
     args = parser.parse_args()
     if args.base_url is not None:
@@ -135,6 +135,9 @@ def parse_queue(description, *, interactive=False, local=False):
         return args, []
     if plan and not shutil.which(args.agent):
         parser.error(f"{args.agent} is missing from PATH")
-    if args.ppa_full_access and any(kind == "ppa" for kind, _, _ in plan):
-        print("Warning: PPA sessions will run with danger-full-access.", file=sys.stderr)
+    if args.agent == "codex" and any(kind == "ppa" for kind, _, _ in plan):
+        if args.ppa_full_access:
+            print("PPA uses danger-full-access inside the isolated task workspace.", file=sys.stderr)
+        else:
+            print("Codex may block the ORFS socket. Use --ppa-full-access for PPA.", file=sys.stderr)
     return args, plan

@@ -22,11 +22,13 @@ PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TOOL = {
     "name": "predict_ppa",
     "description": (
-        "Forecast power (W), effective period (ps), die area (um^2) and estimated risks "
-        "without running EDA. Supply 1-10 independent edits relative to the same measured "
-        "design. For example, one candidate is {\"config\":{\"CORE_UTILIZATION\":35},"
-        "\"sdc\":{\"period\":230}}. Omit unchanged keys. Use an empty array to inspect "
-        "the measured state and supported settings. Fixed RTL only. Verify with a real flow."
+        "Predict power (W), effective period (ps), die area (um^2), flow failure probability "
+        "and target closure probability for fixed RTL. Candidate results are model estimates. "
+        "The tool does not run EDA. Each call uses 'initial' (the original task, by default) "
+        "or the WORK_HOME name of a completed run, such as 'orfs2'. Supply 1-10 independent "
+        "candidates relative to that reference. Omit unchanged keys. One candidate could be "
+        "{\"config\":{\"CORE_UTILIZATION\":35},\"sdc\":{\"period\":230}}. "
+        "An empty candidates array returns the measured reference and supported settings."
     ),
     "inputSchema": {
         "type": "object", "additionalProperties": False, "required": ["candidates"],
@@ -34,9 +36,10 @@ TOOL = {
             "reference": {
                 "type": "string", "default": "initial",
                 "description": (
-                    "Use 'initial' for the supplied task. After a fresh successful finish, "
-                    "use the direct output subdirectory name used for WORK_HOME, e.g. 'orfs' "
-                    "or 'orfs2'. Its configuration and RTL must still match that run."
+                    "Omitting reference selects the original task on every call. For a later "
+                    "successful ORFS finish, supply the WORK_HOME directory name directly under "
+                    "this task's output directory. The configuration and RTL must still match "
+                    "that run. Absolute and nested paths are unsupported."
                 ),
             },
             "candidates": {
@@ -127,7 +130,7 @@ class Session:
             # Keep paths, library exceptions and model internals out of model messages.
             traceback.print_exc(file=sys.stderr)
             failed = True
-            text = "Predictor unavailable for this input. Continue with the measured flow."
+            text = "Predictor unavailable for this input."
         event = dict(utc=datetime.now(timezone.utc).isoformat(), backend=self.backend,
                      elapsed_s=round(time.monotonic() - started, 4), arguments=args,
                      error=failed, result=text if failed else json.loads(text))

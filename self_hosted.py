@@ -77,18 +77,18 @@ def local_session(args, plan, runner):
             shutil.rmtree(home)
 
 
-def local_command(args, kind, task, out, *, interactive):
+def local_command(args, kind, task, out, *, interactive, isolated=False):
     instructions = prompt(task, out)
     predictor_options = []
     if kind == "ppa" and getattr(args, "predictor", None):
         from other_special_mcps.predictor import CLAUDE_TOOL, client_options
-        predictor_options = client_options(args, task, out)
+        predictor_options = client_options(args, task, out, isolated=isolated)
         if args.predictor_guidance:
             instructions += "\n\n" + args.predictor_guidance
     if args.agent == "codex":
         provider = ('model_providers.posteda={name="vLLM",wire_api="responses",'
                     'env_key="VLLM_API_KEY",base_url=' + json.dumps(args.base_url + "/v1") + '}')
-        cmd = ["codex", "--no-daemon"] if interactive else ["codex", "exec", "--json"]
+        cmd = ["codex", "--no-daemon"] if interactive else ["codex", "exec", "--json", "--skip-git-repo-check"]
         cmd += ["-c", 'model_provider="posteda"', "-c", provider, "-c", 'web_search="disabled"',
                 "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false"]
         if not (kind == "ppa" and args.ppa_full_access):
@@ -118,22 +118,22 @@ def transcript_files(agent, env):
     return set((Path(env["CLAUDE_CONFIG_DIR"]) / "projects").glob("*/*.jsonl"))
 
 
-def interactive_session(args, kind, task, out, env):
+def interactive_session(args, kind, task, out, env, client, prefix):
     """Export directly after exit, even when the user has no trusted SessionEnd hook."""
     out.mkdir(parents=True, exist_ok=True)
-    cmd = local_command(args, kind, task, out, interactive=True)
-    before = transcript_files(args.agent, env)
+    cmd = local_command(args, kind, task, out, interactive=True, isolated=True)
+    before = transcript_files(args.agent, client)
     try:
-        return subprocess.run(cmd, cwd=task, env=dict(env, PWD=str(task))).returncode
+        return subprocess.run([*prefix, *cmd], cwd=task, env=client).returncode
     finally:
         # Ignore subagent transcripts. Only export a new file with this task's prompt.
-        new = transcript_files(args.agent, env) - before
+        new = transcript_files(args.agent, client) - before
         if new:
             env["POSTEDA_EXPORT_PENDING"] = "1"
         exported = False
         marker = json.dumps(cmd[-1], ensure_ascii=False)[1:-1].encode()
         for path in new:
-            if path.is_symlink() or not path.is_file():
+            if path.resolve() != path or not path.is_file():
                 continue
             with path.open("rb") as source:
                 if not any(marker in line for line in source):
@@ -141,7 +141,7 @@ def interactive_session(args, kind, task, out, env):
             recorder = Path(__file__).with_name("posteda-record")
             subprocess.run([sys.executable, recorder, "--save"],
                            input=json.dumps({"transcript_path": str(path)}), text=True,
-                           env=dict(env, POSTEDA_RECORD_DIR=str(out)), check=True)
+                           env=dict(client, POSTEDA_RECORD_DIR=str(out)), check=True)
             exported = True
         if exported:
             env.pop("POSTEDA_EXPORT_PENDING", None)

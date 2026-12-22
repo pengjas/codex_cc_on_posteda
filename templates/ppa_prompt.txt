@@ -45,8 +45,7 @@ they give different results. Run it on your working copy in the output directory
 The run writes to `$OUT/orfs/{reports,logs,results}/asap7/<<D>>/<<VARIANT>>/`
 (`<<VARIANT>>` is the `FLOW_VARIANT` set in `<<MK>>`; it is `base` when none is set).
 A full run takes from a few minutes to about an hour, so run it in the background and
-wait for it to finish instead of giving it a short timeout. Delete `$OUT/orfs` (or
-use another `WORK_HOME`) before starting a fresh run. Other make targets include
+wait for it to finish instead of giving it a short timeout. Use a new `WORK_HOME` for each fresh run. Other make targets include
 `synth`, `floorplan`, `place`, `cts` and `route`. In the same image you can also run
 `openroad` and `yosys` yourself (after `source /OpenROAD-flow-scripts/env.sh`), for
 example to load `results/.../6_final.odb` and analyze timing. If you have to stop a
@@ -70,9 +69,9 @@ Put these in the output directory (create it if it does not exist):
 - `reports/` and `logs/`: the reports and logs of a complete flow run (`finish`) of
   exactly that `config/` and `src/`, copied flat out of the run's folders:
 
-      rm -rf "$OUT/reports" "$OUT/logs"
-      cp -r "$OUT/orfs/reports/asap7/<<D>>/<<VARIANT>>" "$OUT/reports"
-      cp -r "$OUT/orfs/logs/asap7/<<D>>/<<VARIANT>>" "$OUT/logs"
+      mkdir -p "$OUT/reports" "$OUT/logs"
+      cp -r "$OUT/orfs/reports/asap7/<<D>>/<<VARIANT>>/." "$OUT/reports/"
+      cp -r "$OUT/orfs/logs/asap7/<<D>>/<<VARIANT>>/." "$OUT/logs/"
 
   so that `reports/6_finish.rpt` and `logs/6_report.json` exist.
 

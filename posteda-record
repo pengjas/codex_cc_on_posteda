@@ -103,6 +103,9 @@ def launch():
     parser.add_argument("output", type=Path, help="Output directory for this task")
     parser.add_argument("options", nargs=argparse.REMAINDER, help="Additional agent options")
     args = parser.parse_args()
+    for parent in Path.cwd().parents:
+        if parent.name == "tasks" and (parent.parent / "run_interactive.py").is_file():
+            sys.exit(f"Use {parent.parent / 'run_interactive.py'} with --only to isolate this task.")
     out = args.output.expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
     os.environ["POSTEDA_RECORD_DIR"] = str(out)

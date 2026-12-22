@@ -51,7 +51,7 @@ class InteractiveTests(unittest.TestCase):
         self.repo = self.root / "test checkout"
         self.repo.mkdir()
         self.run = self.root / "external run"
-        for name in ("run_interactive.py", "posteda-record", "task_queue.py", "create_output_dirs.py"):
+        for name in ("run_interactive.py", "posteda-record", "task_queue.py", "task_workspace.py", "session_tools.py", "create_output_dirs.py"):
             shutil.copy(Path(__file__).with_name(name), self.repo)
         for agent in ("codex", "claude"):
             client = self.root / agent

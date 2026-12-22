@@ -11,9 +11,9 @@ import runpy
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 
+from task_workspace import task_workspace
 from task_queue import agent_options, parse_queue, prompt
 
 
@@ -22,7 +22,7 @@ def timestamp():
 
 
 def command(args, kind, task, out):
-    cmd = ["codex", "exec", "--json", "--add-dir", str(out)]
+    cmd = ["codex", "exec", "--json", "--skip-git-repo-check", "--add-dir", str(out)]
     if not (kind == "ppa" and args.ppa_full_access):
         cmd.append("--approve-for-me")
     return [*cmd, *agent_options(args, kind), "--", prompt(task, out)]
@@ -81,7 +81,7 @@ class ActiveClients:
             stop_client(proc)
 
 
-def record(cmd, task, out, status, env=None, *, render=None, active=None, timeout=None):
+def record(cmd, task, out, status, env, *, prefix, render=None, active=None, timeout=None):
     agent = cmd[0]
     # An exclusive create also prevents two batch runners claiming the same task.
     with (out / f"trajectory-{agent}.jsonl").open("xb") as raw, \
@@ -90,7 +90,7 @@ def record(cmd, task, out, status, env=None, *, render=None, active=None, timeou
         print("USER", cmd[-1], sep="\n", file=log, flush=True)
         completed = False
         timed_out = False
-        with subprocess.Popen(cmd, cwd=task, env=env, start_new_session=True,
+        with subprocess.Popen([*prefix, *cmd], cwd=task, env=env, start_new_session=True,
                               stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=err) as proc:
             # A model can stop emitting events mid-turn. Enforce the deadline
@@ -156,31 +156,33 @@ def record(cmd, task, out, status, env=None, *, render=None, active=None, timeou
 def missing_outputs(kind, out):
     files = ("modified.gds", "report.lyrdb") if kind == "drc" else (
         "reports/6_finish.rpt", "logs/6_report.json")
-    missing = [f for f in files if not (out / f).is_file() or not (out / f).stat().st_size]
+    missing = [f for f in files if (out / f).resolve() != out / f
+               or not (out / f).is_file() or not (out / f).stat().st_size]
     if kind == "ppa":
         for name in ("config", "src"):
             folder = out / name
-            if not folder.is_dir() or not any(folder.iterdir()):
+            if folder.is_symlink() or not folder.is_dir() or not any(folder.iterdir()):
                 missing.append(name)
     return missing
 
 
 def launch(args, kind, task, out, env=None, *, render=None, active=None):
-    out.mkdir(parents=True, exist_ok=True)
-    if any(out.iterdir()):
+    if out.resolve() != out:
+        raise ValueError(f"Refusing a linked output: {out}")
+    if out.exists() and any(out.iterdir()):
         return "skipped"
-    if env is not None:
-        from self_hosted import local_command
-        cmd = local_command(args, kind, task, out, interactive=False)
-        env = dict(env, PWD=str(task))
-    else:
-        cmd = command(args, kind, task, out)
-    status = {"task": str(task), "started": timestamp(), "command": cmd}
-    if env is not None:
-        status.update(base_url=args.base_url, model=args.model)
+    status = {"task": str(task), "started": timestamp()}
     try:
-        status["state"] = record(cmd, task, out, status, env, render=render,
-                                 active=active, timeout=args.timeout)
+        with task_workspace(args, kind, task, out, env) as (copy, client, prefix):
+            if env is not None:
+                from self_hosted import local_command
+                cmd = local_command(args, kind, copy, out, interactive=False, isolated=True)
+                status.update(base_url=args.base_url, model=args.model)
+            else:
+                cmd = command(args, kind, copy, out)
+            status["command"] = cmd
+            status["state"] = record(cmd, copy, out, status, client, prefix=prefix,
+                                     render=render, active=active, timeout=args.timeout)
     except KeyboardInterrupt:
         status["state"] = "interrupted"
     else:
@@ -192,13 +194,6 @@ def launch(args, kind, task, out, env=None, *, render=None, active=None):
         json.dump(status, f, indent=2)
         f.write("\n")
     return status["state"]
-
-
-def isolated_task(args, job, env, render, active=None):
-    # Each client writes its own history, SQLite databases and settings.
-    key = "CODEX_HOME" if args.agent == "codex" else "CLAUDE_CONFIG_DIR"
-    with tempfile.TemporaryDirectory(dir=env[key]) as home:
-        return launch(args, *job, {**env, key: home}, render=render, active=active)
 
 
 def parallel_results(args, plan, env, render):
@@ -215,7 +210,7 @@ def parallel_results(args, plan, env, render):
                         break
                     index, job = entry
                     print(f"[{index}/{len(plan)}] Starting {job[2]}", flush=True)
-                    future = pool.submit(isolated_task, args, job, env, render, active)
+                    future = pool.submit(launch, args, *job, env, render=render, active=active)
                     pending[future] = job[2]
                 if not pending:
                     break
@@ -231,11 +226,7 @@ def parallel_results(args, plan, env, render):
 def serial_results(args, plan, env, render):
     for i, job in enumerate(plan, 1):
         print(f"[{i}/{len(plan)}] Starting {job[2]}", flush=True)
-        if env is not None and args.runs is not None:
-            state = isolated_task(args, job, env, render)
-        else:
-            state = launch(args, *job, env, render=render)
-        yield job[2], state
+        yield job[2], launch(args, *job, env, render=render)
 
 
 def run_queue(args, plan, env=None):

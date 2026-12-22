@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 
+from task_workspace import task_workspace
 from task_queue import agent_options, parse_queue, prompt
 
 
@@ -18,10 +19,9 @@ def recorder():
 
 
 def run_queue(args, plan, env=None):
+    launcher = recorder() if env is None else None
     if env is not None:
         from self_hosted import interactive_session
-    else:
-        launcher = recorder()
     for i, (kind, task, out) in enumerate(plan, 1):
         if i > 1:
             print("Next session in 2 seconds. Press Ctrl+C to stop.", flush=True)
@@ -31,17 +31,14 @@ def run_queue(args, plan, env=None):
             print(f"Skipping changed output folder {out}", flush=True)
             continue
         print(f"[{i}/{len(plan)}] {task}\nSaving to {out}", flush=True)
-        if env is not None:
-            code = interactive_session(args, kind, task, out, env)
-        else:
-            # The first separator belongs to the recorder. The second separates the
-            # prompt from CLI flags, including Claude's variable-length --add-dir.
-            cmd = [launcher, args.agent, str(out), "--", *agent_options(args, kind),
-                   "--", prompt(task, out)]
-            # Inherit the real terminal. Wait for the client itself to exit, even
-            # after it has finished responding to the initial prompt.
-            session = subprocess.run(cmd, cwd=task, env=dict(os.environ, PWD=str(task)))
-            code = session.returncode
+        with task_workspace(args, kind, task, out, env, launcher) as (copy, client, prefix):
+            if env is not None:
+                code = interactive_session(args, kind, copy, out, env, client, prefix)
+            else:
+                # Preserve the interactive terminal and wait for normal hook export.
+                cmd = [launcher, args.agent, str(out), "--", *agent_options(args, kind),
+                       "--", prompt(copy, out)]
+                code = subprocess.run([*prefix, *cmd], cwd=copy, env=client).returncode
         if code:
             print(f"Queue stopped. {args.agent} exited with code {code}.", file=sys.stderr)
             return code if code > 0 else 128 - code
