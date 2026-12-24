@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from score_ppa import (BENCH, FUNCTIONAL_FAILURE, TARGET_FAILURE, check_rtl,
+from score_ppa import (BENCH, BUILD_FAILURE, FUNCTIONAL_FAILURE, TARGET_FAILURE, check_rtl,
                        score_output, snapshot_inputs)
 
 
@@ -113,8 +113,10 @@ def evaluate_ppa(task, out):
                 detail.append(f"{label}  {actual}  target <= {target}")
     if success:
         status = "PASS"
-    elif reason in (FUNCTIONAL_FAILURE, TARGET_FAILURE):
+    elif reason in (FUNCTIONAL_FAILURE, BUILD_FAILURE, TARGET_FAILURE):
         status = "FAIL"
+        if reason == BUILD_FAILURE:
+            detail.append("Submitted RTL failed to compile. See equiv.log.")
     else:
         status = "ERROR"
         detail.append(reason)
@@ -201,7 +203,7 @@ def main():
         log.replace(out / log.name)
     if status in ("PASS", "NA"):
         return 0
-    return 1 if status in ("FAIL", "FAIL_FUNCTIONAL") else 2
+    return 1 if status in ("FAIL", "FAIL_FUNCTIONAL", "FAIL_BUILD_MOD") else 2
 
 
 if __name__ == "__main__":

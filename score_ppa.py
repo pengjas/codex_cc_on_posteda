@@ -37,11 +37,12 @@ import sys
 import tempfile
 
 from build_tasks import mk_var
+from orfs import orfs_command
 
 HERE = Path(__file__).resolve().parent
 BENCH = Path(os.environ.get("POSTEDA_BENCH", HERE.parents[1] / "posteda-bench")).resolve()
-IMAGE = "posteda-bench/orfs:e19b7a517"
 FUNCTIONAL_FAILURE = "fail (functional equivalence)"
+BUILD_FAILURE = "fail (submitted RTL failed to compile)"
 TARGET_FAILURE = "fail (targets not met)"
 DEFAULT_GROUPS = ["ppa_multi", "ppa_mono/area", "ppa_mono/power", "ppa_mono/perf"]
 
@@ -57,15 +58,18 @@ def run_flow(work, mk, design, log):
         folder.mkdir(parents=True)
         (folder / design).symlink_to("../../" + target)
     (work / "orfs").mkdir()
-    return subprocess.run([
-        "docker", "run", "--rm", "--pull=never", "--network=none",
-        "-u", f"{os.getuid()}:{os.getgid()}",
-        "-v", f"{work}:/work:ro", "-v", f"{work}/orfs:/work/orfs",
-        IMAGE, "bash", "-c",
+    flow = [
+        "bash", "-c",
         'source /OpenROAD-flow-scripts/env.sh >/dev/null && '
         'cd /OpenROAD-flow-scripts/flow && '
         'make DESIGN_CONFIG="/work/config/$1" DESIGN_HOME=/work/designs WORK_HOME=/work/orfs finish',
         "score_ppa", mk.name,
+    ]
+    return subprocess.run([
+        "docker", "run", "--rm", "--pull=never", "--network=none",
+        "-u", f"{os.getuid()}:{os.getgid()}",
+        "-v", f"{work}:/work:ro", "-v", f"{work}/orfs:/work/orfs",
+        *orfs_command(flow),
     ], stdout=log, stderr=subprocess.STDOUT).returncode
 
 
@@ -110,6 +114,9 @@ def check_rtl(task, work, out):
                 equiv = "PASS"
             elif rc == 1:
                 equiv = "FAIL_FUNCTIONAL"
+            elif rc == 2 and log.readline().strip() == "FAIL_BUILD_MOD":
+                # The checker also returns 2 for failures building the reference.
+                equiv = "FAIL_BUILD_MOD"
         else:
             print("Missing DESIGN_NAME or RTL checker", file=log)
     (out / "equiv_status.txt").write_text(equiv + "\n")
@@ -139,11 +146,16 @@ def score_snapshot(task, out, tmp):
     equiv = check_rtl(task, work, out)
     if equiv == "FAIL_FUNCTIONAL":
         return 0, 0.0, FUNCTIONAL_FAILURE
+    if equiv == "FAIL_BUILD_MOD":
+        return 0, 0.0, BUILD_FAILURE
     if equiv != "PASS":
         return 0, 0.0, "fail (RTL verification unavailable)"
 
     with open(out / "orfs_rerun.log", "w") as log:
-        if run_flow(work, mk, design, log) != 0:
+        rc = run_flow(work, mk, design, log)
+        if rc == 124:
+            return 0, 0.0, "fail (ORFS rerun timed out after 5 hours)"
+        if rc != 0:
             return 0, 0.0, "fail (ORFS rerun failed)"
     for kind, file in (("reports", "6_finish.rpt"), ("logs", "6_report.json")):
         fresh = work / "orfs" / kind / "asap7" / design / variant / file

@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from other_special_mcps import predictor
+import orfs
 from session_tools import IMAGE, docker_command
 from task_workspace import copy_inputs, task_workspace
 
@@ -84,14 +85,33 @@ class WorkspaceTests(unittest.TestCase):
                 if kind == "ppa":
                     blocked = run("docker", "run", "-v", f"{self.task}:/work", IMAGE, "true")
                     self.assertNotEqual(blocked.returncode, 0)
-                    result = run("docker", "run", "--rm", "-v", f"{self.out}:/work", IMAGE, "true")
+                    result = run("docker", "run", "--rm", "--name", "trial", "-v",
+                                 f"{self.out}:/work", IMAGE, "true")
                     self.assertEqual(result.returncode, 0, result.stderr)
                     args = json.loads(result.stdout)
                     self.assertIn(f"{self.out}:/work", args)
                     self.assertIn("--network=none", args)
-                    self.assertEqual(args[-2:], [IMAGE, "true"])
+                    self.assertEqual(args[args.index(IMAGE):], orfs.orfs_command(["true"], name="trial"))
             self.assertFalse(copy.exists())
             self.assertEqual((self.task / "prompt.txt").read_text(), "original")
+
+    def test_openroad_limit_is_per_container(self):
+        self.assertEqual(orfs.OPENROAD_TIMEOUT, 18000)
+        log = self.base / "timeouts.log"
+        for flags in ([], ["--detach"]):
+            with self.subTest(flags=flags), patch.object(orfs, "OPENROAD_TIMEOUT", 0.1), \
+                    patch.object(orfs, "TIMEOUT_LOG", str(log)):
+                cmd = docker_command(["run", *flags, "--name", "flow", "-v", f"{self.out}:/work",
+                                      IMAGE, "sleep", "10"], self.out, "session-")
+                self.assertEqual("--detach" in cmd[:cmd.index(IMAGE)], bool(flags))
+                # Run the in-container supervisor with an accelerated deadline.
+                result = subprocess.run(cmd[cmd.index(IMAGE)+1:], capture_output=True, text=True, timeout=3)
+                self.assertEqual(result.returncode, 124)
+                self.assertIn(orfs.TIMEOUT_MESSAGE, result.stderr)
+        self.assertEqual(log.read_text().count(orfs.TIMEOUT_MESSAGE), 2)
+        cmd = orfs.orfs_command(["sh", "-c", 'echo "$1" && exit 7', "shell", "two words"])
+        result = subprocess.run(cmd[1:], capture_output=True, text=True, timeout=3)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (7, "two words\n", ""))
 
     def test_reject_other_docker_permissions(self):
         run = ["run", "--rm", "--name", "flow", "-v", f"{self.out}:/work"]

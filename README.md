@@ -69,11 +69,17 @@ PPA sessions use a private Docker command that accepts the pinned ORFS
 image and the assigned output mount in the task instructions. Containers
 have no network access. Container names and listing, logs, wait, stop
 and cleanup operations are scoped to the session. Exiting the session
-stops its remaining containers. OpenROAD has no separate runner timeout.
+stops its remaining containers.
+
+**Each OpenROAD run has a five-hour limit**, including detached runs and
+scoring reruns. On timeout the container exits with code 124. The agent
+can continue working. The message appears in the command output and in
+`$OUT/openroad-timeouts.log` for agent runs. Check this file for detached
+runs. Scoring records timeouts in `orfs_rerun.log`.
 
 **Unattended runs** continue after failures, timeouts and missing outputs.
-Append `--timeout 3600` to limit each task to one hour. Omit it for no time
-limit. A timed-out task keeps its partial trajectory and gets status
+Append `--timeout 3600` to limit each whole task to one hour. Omit it for
+unlimited session time. A timed-out task keeps its partial trajectory and gets status
 `timed_out`. The batch exits with code 1 after the queue finishes if any
 task failed, timed out or was incomplete. Press **Ctrl+C** to stop the queue.
 
@@ -224,7 +230,8 @@ terminal or `"$OUT/single_check.log"`. No run summary is generated.
   These layouts still need zero DRC errors.
 - **PPA** simulates `"$OUT/src"` against the original RTL. If it matches,
   Docker reruns ORFS from that same RTL and `"$OUT/config"` in a clean workspace.
-  Passing requires meeting every original target.
+  Passing requires meeting every original target. `FAIL_BUILD_MOD` means the
+  submitted RTL failed to compile. A reference or checker failure is `FAIL_INFRA`.
 
 Both DRC scorers use the connectivity checker from `POSTEDA_BENCH`.
 Update that checkout before rescoring Reasoning L2 Q4 and L3 Q5. Older

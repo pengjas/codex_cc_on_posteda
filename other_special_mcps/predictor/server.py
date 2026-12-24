@@ -19,6 +19,38 @@ if __name__ == "__main__":
 from other_special_mcps.predictor import InputError
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+# vLLM uses nested JSON schema types to decode Gemma's numeric tool arguments.
+# Keep the frozen predictor responsible for ranges, geometry and unchanged edits.
+NUMBER = {"type": "number"}
+RECTANGLE = {"type": ["array", "null"], "items": NUMBER, "minItems": 4, "maxItems": 4}
+CONFIG = {
+    **{key: {"type": ["number", "null"]} for key in (
+        "ABC_CLOCK_PERIOD_IN_PS", "CORE_UTILIZATION", "PLACE_DENSITY",
+        "RECOVER_POWER", "SETUP_SLACK_MARGIN", "TNS_END_PERCENT")},
+    **{key: {"type": ["integer", "null"]} for key in (
+        "ABC_AREA", "CLUSTER_FLOPS", "GPL_ROUTABILITY_DRIVEN", "MAX_REPAIR_TIMING_ITER",
+        "SKIP_LAST_GASP")},
+    "ASAP7_USE_VT": {"type": ["string", "null"]},
+    "SWAP_ARITH_OPERATORS": {"type": ["string", "integer", "null"], "enum": ["", 1, None]},
+    "CORE_AREA": RECTANGLE,
+    "DIE_AREA": RECTANGLE,
+    "CORE_MARGIN": {**RECTANGLE, "type": ["number", "array", "null"]},
+}
+DELAY = {
+    "type": ["object", "null"], "additionalProperties": False,
+    "required": ["value", "mode", "scope", "minmax", "edge"],
+    "properties": {"value": NUMBER, **{key: {"type": "string"}
+                                      for key in ("mode", "scope", "minmax", "edge")}},
+}
+SDC = {"period": NUMBER, "input_delay": DELAY, "output_delay": DELAY}
+EDIT = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "config": {"type": "object", "additionalProperties": False, "properties": CONFIG},
+        "sdc": {"type": "object", "additionalProperties": False, "properties": SDC},
+    },
+}
 TOOL = {
     "name": "predict_ppa",
     "description": (
@@ -44,8 +76,7 @@ TOOL = {
             },
             "candidates": {
                 "type": "array", "maxItems": 10,
-                "items": {"type": "object", "additionalProperties": False,
-                          "properties": {"config": {"type": "object"}, "sdc": {"type": "object"}}},
+                "items": EDIT,
             },
         },
     },
@@ -83,6 +114,26 @@ def targets(task):
     return limits
 
 
+def normalize_edit(value, schema):
+    """Recover quoted numbers from clients that ignore types. Preserve the raw audit log."""
+    if isinstance(value, dict) and "properties" in schema:
+        return {k: normalize_edit(v, schema["properties"].get(k, {})) for k, v in value.items()}
+    if isinstance(value, list) and "items" in schema:
+        return [normalize_edit(v, schema["items"]) for v in value]
+    types = schema.get("type", ())
+    if not ("number" in types or "integer" in types):
+        return value
+    if (value is None and "null" in types) or (value == "" and "string" in types):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", value):
+        value = float(value)
+        if value.is_integer():
+            value = int(value)
+    if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
+        raise InputError("Use finite JSON numbers for numeric settings.")
+    return value
+
+
 def validate(args):
     if not isinstance(args, dict) or set(args) - {"reference", "candidates"}:
         raise InputError("Provide candidates and optionally reference.")
@@ -96,7 +147,7 @@ def validate(args):
         if (not isinstance(item, dict) or set(item) - {"config", "sdc"}
                 or not any(item.values()) or not all(isinstance(v, dict) for v in item.values())):
             raise InputError(f"Candidate {i} needs config or sdc edit objects only.")
-    return name, items
+    return name, [normalize_edit(item, EDIT) for item in items]
 
 
 class Session:

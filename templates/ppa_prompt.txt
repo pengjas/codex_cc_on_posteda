@@ -44,8 +44,10 @@ they give different results. Run it on your working copy in the output directory
 
 The run writes to `$OUT/orfs/{reports,logs,results}/asap7/<<D>>/<<VARIANT>>/`
 (`<<VARIANT>>` is the `FLOW_VARIANT` set in `<<MK>>`; it is `base` when none is set).
-A full run takes from a few minutes to about an hour, so run it in the background and
-wait for it to finish instead of giving it a short timeout. Use a new `WORK_HOME` for each fresh run. Other make targets include
+Each OpenROAD run has a 5-hour limit. Wait for the process exit status, even in the
+background. Never poll for a report alone. On failure, inspect the run log and stop
+waiting. A timeout exits with code 124 and is recorded in `$OUT/openroad-timeouts.log`.
+Use a new `WORK_HOME` for each fresh run. Other make targets include
 `synth`, `floorplan`, `place`, `cts` and `route`. In the same image you can also run
 `openroad` and `yosys` yourself (after `source /OpenROAD-flow-scripts/env.sh`), for
 example to load `results/.../6_final.odb` and analyze timing. If you have to stop a

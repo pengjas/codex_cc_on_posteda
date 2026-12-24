@@ -187,6 +187,9 @@ echo '{"finish__design__die__area": 262.44}' > "$work/orfs/logs/asap7/gcd/gcd/6_
             self.assertEqual((out / "success.txt").read_text(), "0\n")
             docker.write_text("#!/bin/bash\nexit 1\n")
             self.check_single(out, "ERROR", 2)
+            docker.write_text("#!/bin/bash\nexit 124\n")
+            self.check_single(out, "ERROR", 2)
+            self.assertIn("ORFS rerun timed out after 5 hours", (out / "single_check.log").read_text())
             self.assertFalse((out / "verified_6_finish.rpt").exists())
             self.assertFalse((out / "score_info.json").exists())
             self.assertEqual((out / "success.txt").read_text(), "0\n")
@@ -260,8 +263,11 @@ endmodule""", 1)
         tx.write_text(tx.read_text().replace("assign txd = txd_reg;", "assign txd = 1;"))
         self.check_equiv(out, "FAIL_FUNCTIONAL", 1)
         tx.write_text("invalid Verilog")
-        self.check_equiv(out, "FAIL_INFRA", 2)
+        self.check_equiv(out, "FAIL_BUILD_MOD", 1)
         self.assertEqual((out / "equiv.log").read_text(), "previous batch check")
+        shutil.copytree(task / "config", out / "config")
+        self.check_single(out, "FAIL", 1)
+        self.assertIn("Submitted RTL failed to compile", (out / "single_check.log").read_text())
         self.assertFalse((out / "orfs_rerun.log").exists())
 
     def test_drc_ignores_clean_report_and_previous_success(self):
@@ -321,11 +327,14 @@ endmodule""", 1)
         tx = out / "src/uart_tx.v"
         tx.write_text(tx.read_text().replace("assign txd = txd_reg;", "assign txd = 1;"))
         with patch.object(score_ppa, "run_flow") as flow:
-            for status in ("FAIL_FUNCTIONAL", "FAIL_INFRA"):
+            for status in ("FAIL_FUNCTIONAL", "FAIL_BUILD_MOD"):
                 with self.subTest(status=status):
-                    if status == "FAIL_INFRA":
+                    if status == "FAIL_BUILD_MOD":
                         tx.write_text("invalid Verilog")
-                    self.assertEqual(score_ppa.score_output(task, out)[:2], (0, 0.0))
+                    verdict = score_ppa.score_output(task, out)
+                    self.assertEqual(verdict[:2], (0, 0.0))
+                    if status == "FAIL_BUILD_MOD":
+                        self.assertEqual(verdict[2], score_ppa.BUILD_FAILURE)
                     self.assertEqual((out / "equiv_status.txt").read_text().strip(), status)
             # Older checkers signalled a skip with a successful exit code.
             fake = self.root / "eval/equiv/check_equiv.sh"
@@ -333,6 +342,9 @@ endmodule""", 1)
             fake.write_text("echo 'SKIP: no TB'\n")
             with patch.object(score_ppa, "BENCH", self.root):
                 self.assertEqual(score_ppa.score_output(task, out)[:2], (0, 0.0))
+                self.assertEqual((out / "equiv_status.txt").read_text().strip(), "FAIL_INFRA")
+                fake.write_text("echo FAIL_BUILD_ORIG\nexit 2\n")
+                self.assertEqual(score_ppa.score_output(task, out)[2], "fail (RTL verification unavailable)")
                 self.assertEqual((out / "equiv_status.txt").read_text().strip(), "FAIL_INFRA")
             flow.assert_not_called()
 

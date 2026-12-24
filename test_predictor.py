@@ -31,7 +31,7 @@ class Predictor:
         self.calls = 0
     def predict(self, reference, candidates, targets):
         self.calls += 1
-        return {'calls': self.calls, 'received_reference': reference.name,
+        return {'calls': self.calls, 'received_reference': reference.name, 'edits': candidates,
                 'predictions': [{'index': i, 'delay': 210} for i in range(len(candidates))]}
 """
 
@@ -112,7 +112,7 @@ class Integration(unittest.TestCase):
         calls = [
             ("initialize", {"protocolVersion": "2025-06-18"}),
             ("notifications/initialized", {}), ("tools/list", {}), ("ping", {}),
-            ("tools/call", {"name": "predict_ppa", "arguments": {"candidates": [{"sdc": {"period": 210}}]}}),
+            ("tools/call", {"name": "predict_ppa", "arguments": {"candidates": [{"sdc": {"period": "800"}}]}}),
             ("tools/call", {"name": "predict_ppa", "arguments": {"candidates": [], "reference": "orfs2"}}),
             ("tools/call", {"name": "predict_ppa", "arguments": {"candidates": [], "reference": "../x"}}),
             ("tools/call", {"name": "predict_ppa", "arguments": {"candidates": [], "targets": {}}}),
@@ -126,6 +126,10 @@ class Integration(unittest.TestCase):
         replies = {x["id"]: x["result"] for x in map(json.loads, run.stdout.splitlines())}
         self.assertNotIn(1, replies)
         self.assertEqual(replies[2]["tools"][0]["name"], "predict_ppa")
+        schema = replies[2]["tools"][0]["inputSchema"]["properties"]["candidates"]["items"]["properties"]
+        self.assertEqual(schema["sdc"]["properties"]["period"]["type"], "number")
+        for field in ("CORE_UTILIZATION", "PLACE_DENSITY"):
+            self.assertIn("number", schema["config"]["properties"][field]["type"])
         description = replies[2]["tools"][0]["description"]
         self.assertIn("model estimates", description)
         self.assertIn("does not run EDA", description)
@@ -134,6 +138,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(replies[3], {})
         one = json.loads(replies[4]["content"][0]["text"])
         self.assertEqual(one["backend"], "sample")
+        self.assertEqual(one["edits"], [{"sdc": {"period": 800}}])
         self.assertEqual(one["targets"], {"power": .00195, "delay": 240.6, "area": 304})
         for i, expected in [(4, "initial"), (5, "orfs2"), (8, "initial")]:
             result = json.loads(replies[i]["content"][0]["text"])
@@ -143,6 +148,24 @@ class Integration(unittest.TestCase):
         self.assertTrue(replies[6]["isError"] and replies[7]["isError"])
         log = [json.loads(l) for l in (self.out / "predictor.jsonl").read_text().splitlines()]
         self.assertEqual([v["error"] for v in log], [False, False, True, True, False])
+        self.assertEqual(log[0]["arguments"]["candidates"][0]["sdc"]["period"], "800")
+
+    def test_typed_edits_preserve_strings_and_nulls(self):
+        edit = {"config": {"CORE_UTILIZATION": "35", "PLACE_DENSITY": "0.4", "ASAP7_USE_VT": "LVT",
+                           "DIE_AREA": None, "CORE_MARGIN": ["0.1", 1, "2", ".5"],
+                           "ABC_AREA": "0", "SWAP_ARITH_OPERATORS": ""},
+                "sdc": {"period": "2.3e2", "output_delay": None, "input_delay": {
+                    "value": "0.1", "mode": "ratio", "scope": "all", "edge": "both", "minmax": "both"}}}
+        _, (parsed,) = server.validate({"candidates": [edit]})
+        self.assertEqual(parsed["config"], {"CORE_UTILIZATION": 35, "PLACE_DENSITY": 0.4,
+                         "ASAP7_USE_VT": "LVT", "DIE_AREA": None, "CORE_MARGIN": [0.1, 1, 2, 0.5],
+                         "ABC_AREA": 0, "SWAP_ARITH_OPERATORS": ""})
+        self.assertEqual(parsed["sdc"]["period"], 230)
+        self.assertEqual(parsed["sdc"]["input_delay"]["value"], 0.1)
+        self.assertIsNone(parsed["sdc"]["output_delay"])
+        for bad in (True, None, "NaN", "1e999", "230 ps", "500+100", float("inf")):
+            with self.subTest(bad=bad), self.assertRaises(predictor.InputError):
+                server.validate({"candidates": [{"sdc": {"period": bad}}]})
 
     def test_reference_is_a_single_task_local_name(self):
         for name in (str(self.out), "nested/orfs2", "..", "", None):

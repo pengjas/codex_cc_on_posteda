@@ -13,7 +13,6 @@ import sys
 import threading
 import uuid
 
-IMAGE = "posteda-bench/orfs:e19b7a517"
 SOCKET = "/run/posteda/tools.sock"
 RELAY = "/run/posteda/relay.py"
 
@@ -56,6 +55,9 @@ def client():
 
 if __name__ == "__main__":
     sys.exit(client())
+
+# The relay inside a session only needs client() and the standard library.
+from orfs import IMAGE, orfs_command
 
 
 class Options(argparse.ArgumentParser):
@@ -133,7 +135,7 @@ def docker_command(argv, out, prefix):
         cmd.append("--detach")
     if opts.workdir:
         cmd.append("--workdir=" + opts.workdir)
-    return cmd + opts.command
+    return cmd + orfs_command(opts.command[1:], name=opts.name)
 
 
 class Request(socketserver.BaseRequestHandler):

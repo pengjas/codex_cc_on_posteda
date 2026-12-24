@@ -76,6 +76,13 @@ def copy_inputs(kind, source, dest):
         text = brief.read_text()
         text = text.replace('Delete `$OUT/orfs` (or\nuse another `WORK_HOME`) before starting a fresh run.',
                             'Use a new `WORK_HOME` for each fresh run.')
+        text = text.replace(
+            'A full run takes from a few minutes to about an hour, so run it in the background and\n'
+            'wait for it to finish instead of giving it a short timeout. ',
+            'Each OpenROAD run has a 5-hour limit. Wait for the process exit status, even in the\n'
+            'background. Never poll for a report alone. On failure, inspect the run log and stop\n'
+            'waiting. A timeout exits with code 124 and is recorded in `$OUT/openroad-timeouts.log`.\n'
+        )
         text = text.replace('rm -rf "$OUT/reports" "$OUT/logs"', 'mkdir -p "$OUT/reports" "$OUT/logs"')
         text = re.sub(r'(cp -r "\$OUT/orfs/[^"]+)(?<!/\.)" "\$OUT/(reports|logs)"',
                       r'\1/." "$OUT/\2/"', text)
