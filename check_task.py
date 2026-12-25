@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+from create_output_dirs import validate_output
 from score_ppa import (BENCH, BUILD_FAILURE, FUNCTIONAL_FAILURE, NETLIST_FAILURE,
                        TARGET_FAILURE, check_rtl, score_output, snapshot_inputs)
 
@@ -178,8 +179,10 @@ def main():
         parser.error(f"Missing benchmark task: {task} (check POSTEDA_BENCH)")
     if not out.is_dir():
         parser.error(f"Missing output directory: {out}")
-    if out in (task.resolve(), (Path(__file__).resolve().parent / "tasks" / kind / rel).resolve()):
-        parser.error("Expected a submitted output directory, got the original task.")
+    try:
+        validate_output(out, task)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     (out / "single_check.log").unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="check_task_") as work:

@@ -80,11 +80,24 @@ def render(source, log):
             print(f"[Could not read transcript line {number}]\n", file=log)
 
 
+def check_location(path, *, launch=False):
+    # Standalone installs cannot import the queue's path checks. The interactive
+    # runner invokes this command inside a private copy without the checkout.
+    for root in (path, *path.parents):
+        if (root / "run_interactive.py").is_file() and (root / "tasks").is_dir():
+            if launch or path.is_relative_to(root / "tasks"):
+                sys.exit(f"Use {root / 'run_interactive.py'} with --only to isolate this task.")
+        if (root / "benchmark/ppa_bench").is_dir() or (root / "benchmark/drc_bench").is_dir():
+            if launch or path.is_relative_to(root / "benchmark"):
+                sys.exit("Choose a location outside the original PostEDA benchmark.")
+
+
 def save_session():
     path = json.load(sys.stdin).get("transcript_path")
     if not path or not Path(path).is_file() or not Path(path).stat().st_size:
         sys.exit("posteda-record could not find a nonempty session transcript")
-    out = Path(os.environ["POSTEDA_RECORD_DIR"])
+    out = Path(os.environ["POSTEDA_RECORD_DIR"]).resolve()
+    check_location(out)
     os.umask(0o077)
     # The transcript basename includes the session ID. Publish only complete files.
     with tempfile.TemporaryDirectory(dir=out) as stage:
@@ -103,10 +116,9 @@ def launch():
     parser.add_argument("output", type=Path, help="Output directory for this task")
     parser.add_argument("options", nargs=argparse.REMAINDER, help="Additional agent options")
     args = parser.parse_args()
-    for parent in Path.cwd().parents:
-        if parent.name == "tasks" and (parent.parent / "run_interactive.py").is_file():
-            sys.exit(f"Use {parent.parent / 'run_interactive.py'} with --only to isolate this task.")
+    check_location(Path.cwd(), launch=True)
     out = args.output.expanduser().resolve()
+    check_location(out)
     out.mkdir(parents=True, exist_ok=True)
     os.environ["POSTEDA_RECORD_DIR"] = str(out)
     command = shlex.join([str(Path(__file__).resolve()), "--save"])

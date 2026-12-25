@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 
+from create_output_dirs import validate_output
 from session_tools import ppa_tools
 
 INPUTS = {
@@ -150,9 +151,11 @@ def task_workspace(args, kind, source, out, env=None, recorder=None):
     for system in ("/usr", "/etc", "/bin", "/lib", "/lib64", "/sbin", "/run/systemd/resolve"):
         if source.is_relative_to(system):
             raise ValueError(f"Task inputs must be outside the mounted operating system: {source}")
-    if out.resolve() != out or source == out or source in out.parents or out in source.parents:
-        raise ValueError(f"Unsafe output directory: {out}")
+    # Check again at the mount boundary, including direct calls outside a queue.
+    validate_output(out, source)
     out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise ValueError(f"Refusing to mount a nonempty output directory: {out}")
     with tempfile.TemporaryDirectory(prefix="posteda-", dir="/tmp") as name:
         root = Path(name)
         task = root / kind / source.name

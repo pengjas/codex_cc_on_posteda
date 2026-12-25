@@ -38,7 +38,9 @@ import sys
 import tempfile
 
 from build_tasks import mk_var
+from create_output_dirs import validate_output
 from orfs import IMAGE, orfs_command
+from task_workspace import filesystem
 
 HERE = Path(__file__).resolve().parent
 BENCH = Path(os.environ.get("POSTEDA_BENCH", HERE.parents[1] / "posteda-bench")).resolve()
@@ -77,6 +79,7 @@ def run_flow(work, mk, design, log):
 
 def score_output(task, out):
     """Score one snapshot of config/ and src/. Never reuse an earlier flow."""
+    validate_output(out, task)
     for name in ("verified_6_finish.rpt", "verified_6_report.json", "score_info.json",
                  "netlist.log", "netlist_status.txt", "verifier.log", "equiv.log", "orfs_rerun.log", "equiv_status.txt"):
         (out / name).unlink(missing_ok=True)
@@ -108,8 +111,16 @@ def check_rtl(task, work, out):
     equiv = "FAIL_INFRA"
     with open(out / "equiv.log", "w+") as log:
         if name and check.is_file():
-            rc = subprocess.run(["bash", str(check), str(task / "src"), str(work / "src"), name],
-                                cwd=work.parent, stdout=log, stderr=subprocess.STDOUT).returncode
+            # HDL simulation executes submitted code. Keep all checkout paths
+            # outside its filesystem and allow writes only to disposable storage.
+            cmd = [*filesystem(), "--unshare-net", "--clearenv",
+                   "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+                   "--setenv", "HOME", "/tmp", "--chdir", "/tmp",
+                   "--ro-bind", check.parent, "/checker",
+                   "--ro-bind", task / "src", "/reference",
+                   "--ro-bind", work / "src", "/candidate",
+                   "--", "bash", "/checker/check_equiv.sh", "/reference", "/candidate", name]
+            rc = subprocess.run(cmd, cwd=work.parent, stdout=log, stderr=subprocess.STDOUT).returncode
             # Older benchmark versions also returned zero when skipping a design.
             log.seek(0)
             if rc == 0 and any(line.startswith("PASS:") for line in log):
@@ -246,9 +257,13 @@ def score_attempt(bench_root, run, i, rel):
         return 0, 0.0, "fail (no output folder)"
     print(f"Verifying run{i}  {rel}", flush=True)
     success, vrr, status = score_output(bench_root / rel, out)
-    (out / "success.txt").write_text(f"{success}\n")
-    (out / "vrr.txt").write_text(f"{vrr}\n")
-    (out / "status.txt").write_text(f"{rel}/run{i}: {status}\n")
+    # Replace prior scores without writing through links in an agent's output.
+    for name, value in (("success.txt", success), ("vrr.txt", vrr),
+                        ("status.txt", f"{rel}/run{i}: {status}")):
+        path = out / name
+        path.unlink(missing_ok=True)
+        with path.open("x") as stream:
+            stream.write(f"{value}\n")
     return success, vrr, status
 
 
@@ -262,6 +277,10 @@ def main():
     if not re.fullmatch(r"[1-9][0-9]*", args.parallel):
         parser.error("--parallel or PARALLEL must be a positive integer")
     res = args.results_dir.resolve()
+    try:
+        validate_output(res)
+    except ValueError as exc:
+        parser.error(str(exc))
     groups = args.groups or DEFAULT_GROUPS
     bench_root = BENCH / "benchmark" / "ppa_bench"
     if not bench_root.is_dir():
@@ -312,7 +331,10 @@ def main():
         summary.append(f"  {g:22s} {stats(results, selected, len(runs))}")
     summary.append(f"  {'overall':22s} {stats(results, tasks, len(runs))}")
     summary += ["", "Attempts:"] + ["  " + lines[key] for key in jobs.values()]
-    (res / "ppa_summary.txt").write_text("\n".join(summary) + "\n")
+    report = res / "ppa_summary.txt"
+    report.unlink(missing_ok=True)
+    with report.open("x") as stream:
+        stream.write("\n".join(summary) + "\n")
     print("\n" + "\n".join(summary[:summary.index("Attempts:") - 1]))
     print(f"\nSummary: {res / 'ppa_summary.txt'}")
 

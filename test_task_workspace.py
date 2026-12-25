@@ -59,22 +59,51 @@ class WorkspaceTests(unittest.TestCase):
             with task_workspace(self.args, "ppa", self.task, self.out):
                 self.fail("mounted an input as an output")
 
+    def test_refuse_sibling_tasks_and_nonempty_mounts(self):
+        other = self.task.parent / "q2"
+        bench = self.base / "benchmark/drc_bench"
+        bench.mkdir(parents=True)
+        self.out.mkdir(parents=True)
+        (self.out / "existing").touch()
+        for path in (other, bench / "run1", self.out):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                with task_workspace(self.args, "ppa", self.task, path):
+                    self.fail("unexpected writable mount")
+        self.assertFalse(other.exists())
+        self.assertFalse((bench / "run1").exists())
+
     def test_real_filesystem_and_scoped_docker(self):
         docker = self.base / "docker"
         docker.write_text('#!/usr/bin/python3\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n')
         docker.chmod(0o700)
+        for agent in ("claude", "codex"):
+            self.args.agent = agent
+            self.args.ppa_full_access = agent == "codex"
+            self.check_agent_filesystem(agent)
+
+    def check_agent_filesystem(self, agent):
+        tool = self.base / agent
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o700)
         for kind in ("drc", "ppa"):
-            with self.subTest(kind=kind), task_workspace(
+            self.out = self.base / "external results" / agent / kind
+            with self.subTest(agent=agent, kind=kind), task_workspace(
                     self.args, kind, self.task, self.out) as (copy, env, prefix):
                 def run(*cmd):
                     return subprocess.run([*prefix, *cmd], env=env, cwd=copy, timeout=10,
                                           text=True, capture_output=True)
                 check = run("/bin/sh", "-ec", """
                     test ! -e "$1"
+                    test ! -e "$1/prompt.txt"
+                    if touch "$1/new-file" 2>/dev/null; then exit 21; fi
                     test ! -e /var/run/docker.sock
                     test ! -e /proc/1/root"$1"
                     test "$(cat prompt.txt)" = original
                     if echo invalid > prompt.txt 2>/dev/null; then exit 22; fi
+                    if [ -d src ]; then
+                        if touch src/extra.v 2>/dev/null; then exit 23; fi
+                        if rm src/test.v 2>/dev/null; then exit 24; fi
+                    fi
                     touch scratch "$2/answer"
                     ln -s "$1" "$2/link"
                     test ! -e "$2/link"
@@ -93,6 +122,8 @@ class WorkspaceTests(unittest.TestCase):
                     self.assertIn("--network=none", args)
                     self.assertEqual(args[args.index(IMAGE):], orfs.orfs_command(["true"], name="trial"))
             self.assertFalse(copy.exists())
+            self.assertFalse((self.task / "new-file").exists())
+            self.assertEqual((self.task / "src/test.v").read_text(), "test")
             self.assertEqual((self.task / "prompt.txt").read_text(), "original")
 
     def test_openroad_limit_is_per_container(self):

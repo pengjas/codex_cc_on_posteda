@@ -62,7 +62,10 @@ files stay out of the copy. A standalone export without Git uses its
 provided input files. The agent can create scratch files alongside the
 read-only inputs. Only the assigned output directory persists. The
 original checkout, other tasks, host Docker socket and other results are
-outside the mounted filesystem. The client retains network access for
+outside the mounted filesystem. This also applies to parallel sessions and
+`--ppa-full-access`. The runners refuse output paths inside the original
+task trees. Use the runners for isolation even for a single task.
+The client retains network access for
 model calls. Keep benchmark files private from network services too.
 
 PPA sessions use a private Docker command that accepts the pinned ORFS
@@ -165,8 +168,11 @@ In Codex, use `/hooks` to review `posteda-record --save`.
 
 ```bash
 RUN="$(dirname "$PWD")/codex_cc_results/codex/astra_6_3_xhigh/run1"
-python3 "$PWD/run_codex.py" "$RUN" --model gpt-6.3-astra --effort xhigh
+python3 "$PWD/run_codex.py" "$RUN" --model gpt-6.3-astra --effort xhigh --parallel 3
 ```
+
+`--parallel 3` runs up to three Codex sessions at once. Each task has its
+own workspace, output folder and trajectory. Omit `--parallel` to run one at a time.
 
 This runs `codex exec` with automatic approval review and records JSONL
 events, a readable log, stderr and session status without a hook. Missing
@@ -270,7 +276,9 @@ Keep the benchmark checkout and scoring scripts outside the agent's write
 access. A fresh run prevents reusing fabricated reports. It still executes
 the submitted configuration, and RTL simulation covers only the test inputs.
 
-PPA scoring requires the benchmark's RTL testbenches and host simulators.
+PPA scoring runs submitted RTL in Bubblewrap with network access disabled.
+The checker sees the reference and candidate sources as read-only inputs.
+Install the benchmark's RTL testbenches and host simulators in the system locations.
 Use Verilator 5 with timing support, Make and a C++ compiler with coroutine
 support for Ibex and RISC-V. Other designs use Icarus Verilog. A mismatch,
 a skipped check or a build failure scores zero and prevents the ORFS rerun.

@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 import sys
 
-from create_output_dirs import TASKS, discover_tasks
+from create_output_dirs import TASKS, discover_tasks, validate_output
 
 
 def prompt(task, out):
@@ -26,8 +26,7 @@ def agent_options(args, kind):
 
 
 def pending_tasks(root, selection, limit, runs=None):
-    if root == TASKS.resolve() or TASKS.resolve() in root.parents:
-        raise ValueError("Choose a run directory outside the task inputs")
+    validate_output(root)
     only = selection if selection in ("drc", "ppa") else None
     tasks = discover_tasks(only)
     if selection is not None and not only:
@@ -45,8 +44,7 @@ def pending_tasks(root, selection, limit, runs=None):
         pending = []
         for kind, rel in tasks:
             out = run / rel
-            if out.resolve() != out:
-                raise ValueError(f"Refusing a symlinked output path: {out}")
+            validate_output(out)
             if out.exists() and any(out.iterdir()):
                 skipped += 1
             else:
@@ -73,7 +71,7 @@ def parse_queue(description, *, interactive=False, local=False):
         parser.add_argument("--runs", type=int, metavar="N",
                             help="Repeat the selection under run1 through runN")
         parser.add_argument("--parallel", type=int, default=1, metavar="N",
-                            help="Run up to N self-hosted sessions at once (default: 1)")
+                            help="Run up to N sessions at once (default: 1)")
         parser.add_argument("--timeout", type=int, metavar="SECONDS",
                             help="Wall-clock limit per session in seconds (default: unlimited)")
     if local and not interactive:
@@ -103,8 +101,6 @@ def parse_queue(description, *, interactive=False, local=False):
             parser.error("--parallel must be positive")
         if args.timeout is not None and args.timeout < 1:
             parser.error("--timeout must be positive")
-        if args.parallel > 1 and not args.base_url:
-            parser.error("--parallel requires a self-hosted server. Specify --base-url")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     if args.agent == "claude" and args.ppa_full_access:
@@ -128,8 +124,8 @@ def parse_queue(description, *, interactive=False, local=False):
             print(f"PPA predictor {args.predictor}, extra prompt {args.predictor_prompt or 'off'}")
         if args.base_url:
             print(f"{args.agent} at {args.base_url} using {args.model or 'the only served model'}")
-            if not interactive:
-                print(f"Parallel sessions: up to {args.parallel}")
+        if not interactive:
+            print(f"Parallel sessions: up to {args.parallel}")
         for _, task, out in plan:
             print(f"{task} -> {out}")
         return args, []

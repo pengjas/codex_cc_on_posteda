@@ -41,6 +41,12 @@ assert sys.stdin.read() == ""
 print(json.dumps({"type":"thread.started", "thread_id": str(os.getpid())}))
 print(json.dumps({"type":"item.completed", "item":{"type":"command_execution",
     "command":"echo testing", "aggregated_output":"test output", "exit_code":0}}))
+if os.getenv("HOSTED_PARALLEL_TEST"):
+    import time
+    (Path(os.environ["CODEX_HOME"]) / "session-marker").touch(exist_ok=False)
+    (out / "start").write_text(str(time.monotonic_ns()))
+    time.sleep(1)
+    (out / "end").write_text(str(time.monotonic_ns()))
 if os.getenv("HANG") == out.name:
     import signal, subprocess, time
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -83,6 +89,32 @@ print(json.dumps({"type":"turn.completed"}))
         self.assertFalse(self.run.exists())
         self.batch("--limit", "1")
         self.assertIn("4 to run", self.batch("--dry-run"))
+
+    def test_hosted_parallel_sessions(self):
+        self.assertIn("Parallel sessions: up to 1", self.batch("--dry-run"))
+        self.batch("--parallel", "0", code=2)
+        args = ("--parallel", "3", "--model", "test-model", "--effort", "xhigh")
+        self.assertIn("Parallel sessions: up to 3", self.batch(*args, "--dry-run"))
+        self.assertFalse(self.run.exists())
+        self.env["HOSTED_PARALLEL_TEST"] = "1"
+        self.assertIn("5 completed", self.batch(*args))
+        events = []
+        for name in self.tasks:
+            out = self.run / name.split("/", 1)[1]
+            status = json.loads((out / "codex-status.json").read_text())
+            self.assertNotIn("base_url", status)
+            self.assertIn("test-model", status["command"])
+            self.assertIn('model_reasoning_effort="xhigh"', status["command"])
+            raw = (out / "trajectory-codex.jsonl").read_text()
+            self.assertEqual(json.loads(raw.splitlines()[0])["thread_id"], status["thread_id"])
+            self.assertIn(str(out), (out / "trajectory-codex.log").read_text())
+            events.extend((int((out / key).read_text()), delta)
+                          for key, delta in (("start", 1), ("end", -1)))
+        running = peak = 0
+        for _, delta in sorted(events):
+            running += delta
+            peak = max(peak, running)
+        self.assertEqual(peak, 3)
 
     def test_batch_resume_and_recording(self):
         subprocess.run([sys.executable, "-B", self.repo / "create_output_dirs.py", self.run],

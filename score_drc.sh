@@ -36,6 +36,10 @@ done
 [[ "$parallel" =~ ^[1-9][0-9]*$ ]] || { echo "--parallel or PARALLEL must be a positive integer" >&2; exit 2; }
 (( ${#args[@]} )) || { usage >&2; exit 1; }
 RES="$(realpath "${args[0]}")"
+case "$RES/" in
+    "$HERE/tasks/"*|"$BENCH/benchmark/"*|*/benchmark/drc_bench/*|*/benchmark/ppa_bench/*)
+        echo "Choose a results folder outside task inputs" >&2; exit 2 ;;
+esac
 TASK_GROUP_LIST=("${args[@]:1}")
 [ ${#TASK_GROUP_LIST[@]} -gt 0 ] || TASK_GROUP_LIST=(drc_essential drc_reasoning)
 
@@ -80,7 +84,12 @@ for g in "${TASK_GROUP_LIST[@]}"; do
     while IFS= read -r -d '' task; do
         for ((r = 1; r <= num_runs; r++)); do
             attempt="run$r/${task#"$root"/}"
-            if [[ -d "$RES/$attempt" ]]; then printf '%s\0' "$attempt"; fi
+            if [[ -d "$RES/$attempt" ]]; then
+                [[ "$(realpath "$RES/$attempt")" == "$RES/$attempt" ]] || {
+                    echo "Refusing linked output directory: $attempt" >&2; exit 2;
+                }
+                printf '%s\0' "$attempt"
+            fi
         done
     done < <(find "$root/$g" -type d -name 'q[0-9]*' -print0)
 done | sort -zu > "$stage/attempts"
@@ -113,6 +122,7 @@ while IFS= read -r -d '' attempt; do
     done
 done < "$stage/attempts"
 awk -v dir="$RES" '/^Result directory: / {$0 = "Result directory: " dir} {print}' \
-    "$stage/final_summary_report.log" > "$RES/final_summary_report.log"
+    "$stage/final_summary_report.log" > "$stage/summary"
+mv -fT "$stage/summary" "$RES/final_summary_report.log"
 echo
 echo "Summary: $RES/final_summary_report.log"

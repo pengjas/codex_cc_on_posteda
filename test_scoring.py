@@ -89,6 +89,20 @@ class FinalDesignTests(unittest.TestCase):
                     self.assertEqual(run.returncode, 2)
                     self.assertIn("positive integer", run.stderr)
 
+    def test_score_writes_do_not_follow_links(self):
+        original = self.root / "original"
+        original.write_text("unchanged")
+        rel = Path("ppa_multi/L1/q1")
+        run = self.root / "run1"
+        out = run / rel
+        out.mkdir(parents=True)
+        for name in ("success.txt", "vrr.txt", "status.txt"):
+            (out / name).symlink_to(original)
+        with patch.object(score_ppa, "score_output", return_value=(1, 1, "success")):
+            score_ppa.score_attempt(self.bench / "ppa_bench", run, 1, rel)
+        self.assertEqual(original.read_text(), "unchanged")
+        self.assertEqual((out / "success.txt").read_text(), "1\n")
+
     def test_ppa_mono_aggregate(self):
         results = self.root / "results"
         bench = self.root / "benchmark/ppa_bench"
@@ -357,6 +371,28 @@ endmodule""", 1)
                 self.assertEqual(result, (0, 0.0, "fail (targets not met)"))
                 info = json.loads((out / "score_info.json").read_text())
                 self.assertEqual(info["final_effective_period"], period)
+
+    def test_rtl_check_uses_private_filesystem(self):
+        task = self.bench / "ppa_bench/ppa_multi/L2/q8"
+        work = self.root / "work"
+        shutil.copytree(task / "src", work / "src")
+        # A disposable marker outside the simulator's inputs must be invisible.
+        marker = self.root / "host-marker"
+        marker.touch()
+        check = self.root / "eval/equiv/check_equiv.sh"
+        check.parent.mkdir(parents=True)
+        check.write_text(f"""set -e
+test ! -e '{marker}'
+test -f "$1/gcd.v"
+test -f "$2/gcd.v"
+test ! -w "$1/gcd.v"
+test ! -w "$2/gcd.v"
+touch scratch
+echo 'PASS: isolated'
+""")
+        with patch.object(score_ppa, "BENCH", self.root):
+            self.assertEqual(score_ppa.check_rtl(task, work, self.root), "PASS")
+        self.assertFalse((self.root / "scratch").exists())
 
     def test_ppa_requires_completed_rtl_check(self):
         task = self.bench / "ppa_bench/ppa_mono/perf/L2/q2"

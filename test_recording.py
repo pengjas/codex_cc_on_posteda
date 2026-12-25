@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -11,6 +12,23 @@ RECORDER = Path(__file__).resolve().with_name("posteda-record")
 
 
 class RecordingTests(unittest.TestCase):
+    def test_direct_launch_or_output_in_originals_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = root / "runner"
+            checkout.mkdir()
+            (checkout / "run_interactive.py").touch()
+            for task in (checkout / "tasks/ppa/ppa_multi/L2/q1",
+                         root / "reference/benchmark/drc_bench/drc_essential/L1/q1"):
+                task.mkdir(parents=True)
+                for agent in ("codex", "claude"):
+                    for cwd, out in ((task, root / "result"), (root, task / "result")):
+                        with self.subTest(agent=agent, task=task, cwd=cwd):
+                            run = subprocess.run([sys.executable, RECORDER, agent, out], cwd=cwd,
+                                                 env={"PATH": str(root)}, capture_output=True, text=True)
+                            self.assertNotEqual(run.returncode, 0)
+                            self.assertFalse(out.exists())
+
     def test_session_logs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -8,6 +8,22 @@ import re
 TASKS = Path(__file__).resolve().parent / "tasks"
 
 
+def validate_output(path, source=None):
+    """Use a canonical output path outside this and other PostEDA input trees."""
+    if path.resolve() != path:
+        raise ValueError(f"Refusing a symlinked output path: {path}")
+    if source is not None and (source == path or path in source.parents or source in path.parents):
+        raise ValueError(f"Output overlaps the original task: {path}")
+    for parent in (path, *path.parents):
+        if parent.name == "tasks" and (parent == TASKS or
+                (source is not None and source.is_relative_to(parent)) or
+                (parent.parent / "run_interactive.py").is_file()):
+            raise ValueError(f"Choose an output directory outside the task inputs: {path}")
+        if parent.name == "benchmark" and any(
+                (parent / suite).is_dir() for suite in ("drc_bench", "ppa_bench")):
+            raise ValueError(f"Choose an output directory outside the benchmark inputs: {path}")
+
+
 def natural_order(path):
     return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", str(path))]
 
@@ -40,7 +56,10 @@ def main():
     run_dir = args.run_dir.expanduser().resolve()
 
     try:
+        validate_output(run_dir)
         paths = discover_tasks(args.only)
+        for _, path in paths:
+            validate_output(run_dir / path)
         for _, path in paths:
             (run_dir / path).mkdir(parents=True, exist_ok=True)
     except (OSError, ValueError) as exc:
