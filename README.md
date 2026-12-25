@@ -260,6 +260,12 @@ the verification, even for an attempt that already has a score.
   `orfs_rerun.log` in the output folder. The benchmark metric and scoring scripts
   use the original targets. PPA scoring requires Docker access.
 
+For the 16 `float_multi` tasks, full scoring also compares the freshly synthesized
+ASAP7 netlist with the reference RTL. Check `netlist_status.txt` and `netlist.log`
+for that verdict. A missing or mismatched netlist scores zero. The `--equiv-only`
+option runs just the RTL simulation. Use the updated benchmark checkout when scoring
+these tasks because the reference multiplier and its baseline measurements changed.
+
 Keep the benchmark checkout and scoring scripts outside the agent's write
 access. A fresh run prevents reusing fabricated reports. It still executes
 the submitted configuration, and RTL simulation covers only the test inputs.

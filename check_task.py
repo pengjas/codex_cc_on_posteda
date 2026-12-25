@@ -9,8 +9,8 @@ import subprocess
 import sys
 import tempfile
 
-from score_ppa import (BENCH, BUILD_FAILURE, FUNCTIONAL_FAILURE, TARGET_FAILURE, check_rtl,
-                       score_output, snapshot_inputs)
+from score_ppa import (BENCH, BUILD_FAILURE, FUNCTIONAL_FAILURE, NETLIST_FAILURE,
+                       TARGET_FAILURE, check_rtl, score_output, snapshot_inputs)
 
 
 TASK = re.compile(r"(?:^|/)((?:drc_essential|drc_reasoning|ppa_multi|ppa_mono/(?:area|power|perf))"
@@ -103,6 +103,9 @@ def evaluate_ppa(task, out):
         if summary.startswith(("PASS: ", "FAIL: ")):
             rtl += "  " + summary.split(": ", 1)[1]
         detail.append(rtl)
+    if (out / "netlist_status.txt").is_file():
+        verdict = (out / "netlist_status.txt").read_text().strip()
+        detail.append(f"Synthesized netlist {verdict}" + ("" if verdict == "PASS" else "  See netlist.log."))
     if (out / "score_info.json").is_file():
         info = json.loads((out / "score_info.json").read_text())
         for key, label in (("effective_period", "Period (ps)"), ("power", "Power (W)"),
@@ -113,7 +116,7 @@ def evaluate_ppa(task, out):
                 detail.append(f"{label}  {actual}  target <= {target}")
     if success:
         status = "PASS"
-    elif reason in (FUNCTIONAL_FAILURE, BUILD_FAILURE, TARGET_FAILURE):
+    elif reason in (FUNCTIONAL_FAILURE, BUILD_FAILURE, NETLIST_FAILURE, TARGET_FAILURE):
         status = "FAIL"
         if reason == BUILD_FAILURE:
             detail.append("Submitted RTL failed to compile. See equiv.log.")

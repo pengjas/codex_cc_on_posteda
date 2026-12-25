@@ -5,10 +5,12 @@ through OpenROAD-flow-scripts (ORFS) on the ASAP7 7 nm platform.
 
 The design has completed the OpenROAD flow, but area is not met.
 
-Current area: 1060.41 um^2
+Current area: 1174.78 um^2
 Target area: <= 1005 um^2
 
 Analyze any available files and optimize the design configuration or timing constraints in `config/.mk` and `config/.sdc` or Verilog source code in `src/` to meet the area target. You may reference `FlowVariables.md` for available tuning options.
+
+Preserve the multiplier interface and results, including signed zeros, subnormals, infinities and NaNs. With inputs held constant, the result must settle within 40 clock cycles and stay stable for the next eight. Both RTL and the synthesized netlist are checked.
 
 ## Files in this directory
 
@@ -50,9 +52,10 @@ they give different results. Run it on your working copy in the output directory
 
 The run writes to `$OUT/orfs/{reports,logs,results}/asap7/float_multi/max_area_v1/`
 (`max_area_v1` is the `FLOW_VARIANT` set in `float_multi.mk`; it is `base` when none is set).
-A full run takes from a few minutes to about an hour, so run it in the background and
-wait for it to finish instead of giving it a short timeout. Delete `$OUT/orfs` (or
-use another `WORK_HOME`) before starting a fresh run. Other make targets include
+Each OpenROAD run has a 5-hour limit. Wait for the process exit status, even in the
+background. Never poll for a report alone. On failure, inspect the run log and stop
+waiting. A timeout exits with code 124 and is recorded in `$OUT/openroad-timeouts.log`.
+Use a new `WORK_HOME` for each fresh run. Other make targets include
 `synth`, `floorplan`, `place`, `cts` and `route`. In the same image you can also run
 `openroad` and `yosys` yourself (after `source /OpenROAD-flow-scripts/env.sh`), for
 example to load `results/.../6_final.odb` and analyze timing. If you have to stop a
@@ -76,9 +79,9 @@ Put these in the output directory (create it if it does not exist):
 - `reports/` and `logs/`: the reports and logs of a complete flow run (`finish`) of
   exactly that `config/` and `src/`, copied flat out of the run's folders:
 
-      rm -rf "$OUT/reports" "$OUT/logs"
-      cp -r "$OUT/orfs/reports/asap7/float_multi/max_area_v1" "$OUT/reports"
-      cp -r "$OUT/orfs/logs/asap7/float_multi/max_area_v1" "$OUT/logs"
+      mkdir -p "$OUT/reports" "$OUT/logs"
+      cp -r "$OUT/orfs/reports/asap7/float_multi/max_area_v1/." "$OUT/reports/"
+      cp -r "$OUT/orfs/logs/asap7/float_multi/max_area_v1/." "$OUT/logs/"
 
   so that `reports/6_finish.rpt` and `logs/6_report.json` exist.
 

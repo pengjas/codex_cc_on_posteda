@@ -12,7 +12,8 @@ output folder counts as a failure.
 For each output:
   1. RTL check: eval/equiv/check_equiv.sh compares the output's src/ with the task's.
      Only a completed, passing RTL check permits the flow to run.
-  2. Run ORFS finish in a fresh Docker workspace. Collect metrics from its
+  2. Run ORFS finish in a fresh Docker workspace. Check the synthesized
+     float_multi netlist for multiplier tasks. Collect metrics from its
      reports/6_finish.rpt and logs/6_report.json
      (eval/ppa_metric_collection.py), against the targets in the task's info.json.
   3. Success and VRR (eval/ppa_score.py).
@@ -37,11 +38,12 @@ import sys
 import tempfile
 
 from build_tasks import mk_var
-from orfs import orfs_command
+from orfs import IMAGE, orfs_command
 
 HERE = Path(__file__).resolve().parent
 BENCH = Path(os.environ.get("POSTEDA_BENCH", HERE.parents[1] / "posteda-bench")).resolve()
 FUNCTIONAL_FAILURE = "fail (functional equivalence)"
+NETLIST_FAILURE = "fail (synthesized multiplier mismatch)"
 BUILD_FAILURE = "fail (submitted RTL failed to compile)"
 TARGET_FAILURE = "fail (targets not met)"
 DEFAULT_GROUPS = ["ppa_multi", "ppa_mono/area", "ppa_mono/power", "ppa_mono/perf"]
@@ -76,7 +78,7 @@ def run_flow(work, mk, design, log):
 def score_output(task, out):
     """Score one snapshot of config/ and src/. Never reuse an earlier flow."""
     for name in ("verified_6_finish.rpt", "verified_6_report.json", "score_info.json",
-                 "verifier.log", "equiv.log", "orfs_rerun.log", "equiv_status.txt"):
+                 "netlist.log", "netlist_status.txt", "verifier.log", "equiv.log", "orfs_rerun.log", "equiv_status.txt"):
         (out / name).unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="score_ppa_") as tmp:
         try:
@@ -123,6 +125,27 @@ def check_rtl(task, work, out):
     return equiv
 
 
+def check_netlist(task, netlist, out):
+    """Check the fresh synthesis result before using any PPA measurements."""
+    status = "FAIL_INFRA"
+    check = BENCH / "eval/equiv/check_float_netlist.sh"
+    with open(out / "netlist.log", "w+") as log:
+        if netlist.resolve() != netlist or not netlist.is_file() or not netlist.stat().st_size:
+            print("Missing or invalid synthesized multiplier netlist", file=log)
+        elif not check.is_file():
+            print("Missing benchmark netlist checker", file=log)
+        else:
+            rc = subprocess.run(["bash", check, task / "src", netlist, IMAGE],
+                                cwd=netlist.parent, stdout=log, stderr=subprocess.STDOUT).returncode
+            log.seek(0)
+            if rc == 0 and any(line.startswith("PASS:") for line in log):
+                status = "PASS"
+            elif rc == 1:
+                status = "FAIL_FUNCTIONAL"
+    (out / "netlist_status.txt").write_text(status + "\n")
+    return status
+
+
 def score_snapshot(task, out, tmp):
     work = tmp / "work"
     error = snapshot_inputs(out, work, ("config", "src"))
@@ -157,6 +180,14 @@ def score_snapshot(task, out, tmp):
             return 0, 0.0, "fail (ORFS rerun timed out after 5 hours)"
         if rc != 0:
             return 0, 0.0, "fail (ORFS rerun failed)"
+    # The original design selects the check even if the submission renamed it.
+    if mk_var(original.read_text(), "DESIGN_NAME") == "float_multi":
+        netlist = work / "orfs/results/asap7" / design / variant / "1_2_yosys.v"
+        status = check_netlist(task, netlist, out)
+        if status == "FAIL_FUNCTIONAL":
+            return 0, 0.0, NETLIST_FAILURE
+        if status != "PASS":
+            return 0, 0.0, "fail (netlist verification unavailable)"
     for kind, file in (("reports", "6_finish.rpt"), ("logs", "6_report.json")):
         fresh = work / "orfs" / kind / "asap7" / design / variant / file
         if not fresh.is_file() or not fresh.stat().st_size or fresh.resolve() != fresh:

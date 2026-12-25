@@ -147,6 +147,48 @@ class FinalDesignTests(unittest.TestCase):
         self.assertFalse((out / "verified.lyrdb").exists())
         self.assertEqual((out / "success.txt").read_text(), "0\n")
 
+    def test_float_netlist_must_match_before_scoring(self):
+        rel = "ppa_multi/L2/q16"
+        task = self.bench / "ppa_bench" / rel
+        out = self.root / "run1" / rel
+        for name in ("config", "src"):
+            shutil.copytree(task / name, out / name)
+        # Simulate the ORFS file layout and supply an empty cell library
+        # for the behavioral stand-in. Both Icarus checks are real.
+        docker = self.root / "docker"
+        docker.write_text("""#!/bin/bash
+set -eu
+for arg in "$@"; do
+    case "$arg" in *:/work:ro) work="${arg%:/work:ro}" ;; esac
+done
+if [ -z "${work:-}" ]; then
+    echo '// no cells required'
+    exit 0
+fi
+base=asap7/float_multi/base
+mkdir -p "$work/orfs"/{reports,logs,results}/"$base"
+printf 'core_clock period_min = 1.0\\nTotal 0 0 0 0.001 100.0%%\\n' > "$work/orfs/reports/$base/6_finish.rpt"
+echo '{"finish__design__die__area": 1}' > "$work/orfs/logs/$base/6_report.json"
+net="$work/orfs/results/$base/1_2_yosys.v"
+case "$TEST_NET" in
+    pass) cp "$work/src/float_multi.v" "$net" ;;
+    wrong) echo 'module float_multi(input clk,rst, input [31:0] a,b, output [31:0] z); assign z=0; endmodule' > "$net" ;;
+    missing) ;;
+esac
+""")
+        docker.chmod(0o700)
+        with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
+            for mode, status, rc, verdict in (("pass", "PASS", 0, "PASS"),
+                                              ("wrong", "FAIL", 1, "FAIL_FUNCTIONAL"),
+                                              ("missing", "ERROR", 2, "FAIL_INFRA")):
+                with self.subTest(mode=mode):
+                    os.environ["TEST_NET"] = mode
+                    self.check_single(out, status, rc)
+                    self.assertEqual((out / "equiv_status.txt").read_text().strip(), "PASS")
+                    self.assertEqual((out / "netlist_status.txt").read_text().strip(), verdict)
+                    self.assertEqual((out / "score_info.json").exists(), rc == 0)
+                    self.assertEqual(float((out / "vrr.txt").read_text()), float(rc == 0))
+
     def test_single_ppa_reruns_even_after_a_pass(self):
         rel = "ppa_mono/perf/L1/q1"
         task = self.bench / "ppa_bench" / rel
