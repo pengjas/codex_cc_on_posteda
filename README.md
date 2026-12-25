@@ -130,7 +130,9 @@ Messages API. The model must support tool calls.
 ### Optional PPA predictor for self-hosted sessions
 
 `predict_ppa` estimates power, effective period and die area for configuration
-and SDC edits with fixed RTL. It does not run EDA.
+and SDC edits. It starts from the original task. After changing RTL, use a
+completed run as the reference, for example `"reference": "orfs2"` for a
+`WORK_HOME` named `orfs2`. Keep that run’s inputs unchanged.
 
 Add these flags to either self-hosted command above for Codex or Claude Code.
 
@@ -144,7 +146,8 @@ Add these flags to either self-hosted command above for Codex or Claude Code.
   once to each PPA task’s opening message. The agent decides when to call the tool.
 - **No predictor** — omit both flags. DRC tasks are always unaffected.
 
-Q1-fix10 requires a local installation with weights and reference data.
+Q1-fix10 requires local weights and reference data. New RTL uses Docker for
+feature extraction. Only a missing original netlist needs baseline synthesis.
 Set `POSTEDA_RESPONSE_MODEL` if it lives outside the default layout.
 Use a fresh results directory for each comparison to avoid skipping tasks.
 

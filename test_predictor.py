@@ -10,10 +10,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from other_special_mcps import predictor
 from other_special_mcps.predictor import server
+from other_special_mcps.predictor import reference_features as features
 from other_special_mcps.predictor.backends import q1fix10
 from self_hosted import local_command
 from task_queue import parse_queue, prompt
@@ -134,6 +136,7 @@ class Integration(unittest.TestCase):
         self.assertIn("model estimates", description)
         self.assertIn("does not run EDA", description)
         self.assertIn("WORK_HOME", description)
+        self.assertIn("modified RTL", replies[2]["tools"][0]["inputSchema"]["properties"]["reference"]["description"])
         self.assertNotIn("Verify with a real flow", description)
         self.assertEqual(replies[3], {})
         one = json.loads(replies[4]["content"][0]["text"])
@@ -241,12 +244,118 @@ class Integration(unittest.TestCase):
             path.write_text("data")
         q1fix10.snapshot(ref, dest)
         self.assertEqual((dest / q1fix10.NETLIST).read_text(), "data")
+        # A source edited mid-synthesis can still be older than the final netlist.
+        early = self.out / "orfs2/results/asap7/top/base/clock_period.txt"
+        early.write_text("210")
+        os.utime(early, (mk.stat().st_mtime - 5,) * 2)
+        with self.assertRaisesRegex(predictor.InputError, "after synthesis started"):
+            q1fix10.snapshot(ref, dest)
         os.utime(mk, (path.stat().st_mtime + 5,) * 2)
         with self.assertRaises(predictor.InputError):
             q1fix10.snapshot(ref, dest)
         (self.out / "src/linked").symlink_to(self.guidance)
         with self.assertRaises(predictor.InputError):
             q1fix10.files(self.out)
+
+    def test_cache_never_publishes_partial_features(self):
+        with self.assertRaises(ValueError):
+            with features.cache_entry(self.base, "rtl", "a") as (folder, new):
+                self.assertTrue(new)
+                (folder / "test").write_text("partial")
+                raise ValueError()
+        with features.cache_entry(self.base, "rtl", "a") as (folder, new):
+            self.assertTrue(new)
+            self.assertFalse((folder / "test").exists())
+            (folder / "test").write_text("complete")
+        with features.cache_entry(self.base, "rtl", "a") as (folder, new):
+            self.assertFalse(new)
+            self.assertEqual((folder / "test").read_text(), "complete")
+
+    def test_named_finish_first_resolves_original_label(self):
+        mk = self.task / "design.mk"
+        mk.write_text("export FLOW_VARIANT = base\n")
+        alias = next(iter(q1fix10.HINT_VARIANTS))
+        original = mk.read_text().replace("base", alias)
+        hashes = {"config/design.mk": hashlib.sha256(original.encode()).hexdigest()}
+        bank = SimpleNamespace(fingerprint=json.dumps, sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
+        obj = object.__new__(q1fix10.Predictor)
+        start = {"top": "gcd"}
+        obj.model = SimpleNamespace(bank={"starting": {json.dumps(hashes): start}})
+        ref = server.Reference(self.task, self.out, "orfs2")
+        doc = SimpleNamespace(top="gcd", mk_path=mk, assignments={}, clock={}, static_sdc=[])
+        modules = {"bank": bank, "react_response_q1_search.actions": SimpleNamespace(Document=lambda p: doc)}
+        with patch.dict(sys.modules, modules), patch.object(q1fix10, "files", return_value={"config/design.mk": mk}):
+            key, changed = obj.identify(ref, doc, {"config/design.mk": "edited"}, None)
+        self.assertFalse(changed)
+        self.assertIs(obj.model.bank["starting"][key], start)
+
+    def test_changed_rtl_requires_matching_sdc_and_cell_inventory(self):
+        run = self.out / "orfs2"
+        results = run / "results/asap7/top/base"
+        reports = run / "reports/asap7/top/base"
+        net = self.task / q1fix10.NETLIST
+        for folder in (results, reports, net.parent):
+            folder.mkdir(parents=True)
+        doc = SimpleNamespace(top="top", root=self.task, sdc_path=self.task / "top.sdc")
+        doc.sdc_path.write_text("set clk_period 300")
+        shutil.copyfile(doc.sdc_path, results / "1_2_yosys.sdc")
+        (reports / "synth_check.txt").write_text("Found and reported 0 problems.")
+        (reports / "synth_stat.txt").write_text("=== top ===\n 1 0.17 INV_ASAP7_R\n")
+        net.write_text("INV_ASAP7_R u01 (.I(a), .Y(z));")
+        q1fix10.check_changed_finish(doc, results)
+        for broken in ("", "BUF_ASAP7_R u01 (.I(a), .Y(z));"):
+            with self.subTest(broken=broken), self.assertRaises(predictor.InputError):
+                net.write_text(broken)
+                q1fix10.check_changed_finish(doc, results)
+        net.write_text("INV_ASAP7_R u01 (.I(a), .Y(z));")
+        doc.sdc_path.write_text("set clk_period 200")
+        with self.assertRaises(predictor.InputError):
+            q1fix10.check_changed_finish(doc, results)
+
+    def test_changed_rtl_uses_private_features_and_restores_bank_on_error(self):
+        obj = object.__new__(q1fix10.Predictor)
+        obj.cache, obj.private = self.base / "shared", None
+        old = {"top": "old"}
+        obj.model = SimpleNamespace(bank={"starting": {}, "generic": {"src": old}})
+        ref = server.Reference(self.task, self.out, "orfs2")
+        bank = SimpleNamespace(fingerprint=lambda x: "src", source=lambda x: x)
+        with patch.dict(sys.modules, bank=bank), patch.object(q1fix10, "generic_features") as get, \
+             patch.object(q1fix10, "initial_netlist") as synth:
+            get.return_value = {"top": "new"}
+            with self.assertRaisesRegex(ValueError, "predict failed"):
+                with obj.prepare(ref, object(), {}, "key", True):
+                    self.assertIs(obj.model.bank["generic"]["src"], get.return_value)
+                    raise ValueError("predict failed")
+            self.assertIs(obj.model.bank["generic"]["src"], old)
+            self.assertEqual(get.call_args.args[-1], Path(obj.private.name))
+            get.side_effect = AssertionError("unsupported logic")
+            with self.assertRaisesRegex(predictor.InputError, "Reference features"):
+                with obj.prepare(ref, object(), {}, "key", True):
+                    self.fail("failed extraction must stop before inference")
+            self.assertIs(obj.model.bank["generic"]["src"], old)
+            obj.private.cleanup()
+            synth.assert_not_called()
+
+    def test_mapped_cache_switches_back_after_archive_call(self):
+        tables = SimpleNamespace(GR="archive")
+        features10 = SimpleNamespace(Z="archive")
+        class Model:
+            def graph(self, ref, doc, proof, force):
+                key = proof["hashes"].get(q1fix10.NETLIST, "archive")
+                tables.GR = features10.Z = self.net.lib.fetch = key
+                return 0, [], key, "parsed_reference" if key != "archive" else "initial_archive"
+
+        class Cached(features.MappedCache, Model):
+            pass
+
+        model = Cached()
+        model.net = SimpleNamespace(lib=SimpleNamespace())
+        doc = SimpleNamespace(top="top")
+        with patch.dict(sys.modules, predict=SimpleNamespace(inputs9=tables, model10=features10)):
+            for key in ("archive", "A", "archive", "A", "B", "B", "A", "archive"):
+                proof = {"hashes": {} if key == "archive" else {q1fix10.NETLIST: key}}
+                model.graph(None, doc, proof)
+                self.assertEqual((tables.GR, features10.Z, model.net.lib.fetch), (key, key, key))
 
 
 if __name__ == "__main__":

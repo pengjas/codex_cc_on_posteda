@@ -55,8 +55,9 @@ TOOL = {
     "name": "predict_ppa",
     "description": (
         "Predict power (W), effective period (ps), die area (um^2), flow failure probability "
-        "and target closure probability for fixed RTL. Candidate results are model estimates. "
-        "The tool does not run EDA. Each call uses 'initial' (the original task, by default) "
+        "and target closure probability for config and SDC edits to a measured design. "
+        "Candidate results are model estimates. The tool does not run EDA on candidates. "
+        "Each call uses 'initial' (the original task, by default) "
         "or the WORK_HOME name of a completed run, such as 'orfs2'. Supply 1-10 independent "
         "candidates relative to that reference. Omit unchanged keys. One candidate could be "
         "{\"config\":{\"CORE_UTILIZATION\":35},\"sdc\":{\"period\":230}}. "
@@ -70,8 +71,9 @@ TOOL = {
                 "description": (
                     "Omitting reference selects the original task on every call. For a later "
                     "successful ORFS finish, supply the WORK_HOME directory name directly under "
-                    "this task's output directory. The configuration and RTL must still match "
-                    "that run. Absolute and nested paths are unsupported."
+                    "this task's output directory. A finish may include modified RTL. The "
+                    "configuration and RTL must still match that run. Absolute and nested "
+                    "paths are unsupported."
                 ),
             },
             "candidates": {

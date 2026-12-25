@@ -1,17 +1,20 @@
 """Adapter for the frozen local Q1-fix10 CPU ensemble. No agent or EDA launcher."""
 import hashlib
+from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 
 from .. import InputError
+from ..reference_features import MappedCache, NETLIST, generic_features, initial_netlist
 from build_tasks import HINT_VARIANTS, mk_var
 
 STAGES = ("2_1_floorplan", "3_5_place_dp", "4_1_cts", "5_1_grt", "6_report")
 REPORTS = ["reports/6_finish.rpt"] + ["logs/" + s + ".json" for s in STAGES]
-NETLIST = "results/1_2_yosys.v"
 
 
 def checked(path):
@@ -36,8 +39,13 @@ def files(root):
 
 
 def copy(src, dest):
+    src = checked(src)
+    before = src.stat()
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(checked(src), dest)
+    shutil.copyfile(src, dest)
+    after = checked(src).stat()
+    if (before.st_ino, before.st_ctime_ns, before.st_size) != (after.st_ino, after.st_ctime_ns, after.st_size):
+        raise InputError("Reference files changed during inspection.")
 
 
 def snapshot(ref, dest):
@@ -70,8 +78,42 @@ def snapshot(ref, dest):
             synthesized = src.stat().st_mtime_ns
         elif src.stat().st_mtime_ns < synthesized:
             raise InputError("The selected reports predate the synthesized netlist.")
-    if any(src.stat().st_mtime_ns > synthesized for src in paths.values()):
-        raise InputError("The selected configuration or sources changed since synthesis.")
+    results = root / ref.name / "results" / "asap7" / design / variant
+    # In Q1, clock_period.txt is a prerequisite of RTL canonicalization. An edit
+    # while Yosys is running can predate the final netlist but still be stale.
+    cutoff = synthesized
+    for artifact in ("clock_period.txt", "1_1_yosys_canonicalize.rtlil"):
+        path = results / artifact
+        if path.exists():
+            cutoff = min(cutoff, checked(path).stat().st_mtime_ns)
+    parents = {p.parent for p in paths.values()} | {root / "src", root / "config"}
+    for path in (*paths.values(), *parents):
+        stat = path.stat()
+        if max(stat.st_mtime_ns, stat.st_ctime_ns) > cutoff:
+            raise InputError("The selected inputs changed after synthesis started.")
+    if files(root) != paths or any(checked(src).read_bytes() != (dest / k).read_bytes()
+                                   for k, src in paths.items()):
+        raise InputError("Reference inputs changed during inspection.")
+    return results
+
+
+def check_changed_finish(doc, results):
+    """Cross-check a changed design against its own ORFS artifacts, without synthesis."""
+    reports = results.parents[3] / "reports" / results.relative_to(results.parents[2])
+    if checked(results / "1_2_yosys.sdc").read_bytes() != doc.sdc_path.read_bytes():
+        raise InputError("The SDC differs from the selected synthesis input.")
+    stat = checked(reports / "synth_stat.txt").read_text()
+    check = checked(reports / "synth_check.txt").read_text()
+    if "Found and reported 0 problems." not in check:
+        raise InputError("The measured RTL did not pass the synthesis check.")
+    netlist = (doc.root / NETLIST).read_text()
+    instances = Counter(re.findall(r"^\s*(\w+_ASAP7_\w+)\s+\S+\s*\(", netlist, re.M))
+    reported = Counter()
+    for n, name in re.findall(r"^\s*(\d+)\s+\S+\s+(\w+_ASAP7_\w+)\s*$", stat, re.M):
+        reported[name] += int(n)
+    if (not instances or instances != reported
+            or not re.search(rf"^\s*=== {re.escape(doc.top)} ===\s*$", stat, re.M)):
+        raise InputError("The mapped netlist differs from the synthesis report.")
 
 
 def match_start(bank, hashes, mk, fingerprint):
@@ -101,20 +143,88 @@ class Predictor:
     def __init__(self, root):
         sys.path.insert(0, str(root / "full_guided_q1fix10"))
         from predict import Live
+        self.cache = root / "q1fix10_references"
+        self.private = None
         if (root / "q1fix10_uart/reference.json").is_file() and (root / "q1fix10_uart/live_uart.py").is_file():
-            from q1fix10_uart.live_uart import UARTLive
-            self.model = UARTLive()
-        else:
-            self.model = Live()
+            from q1fix10_uart.live_uart import UARTLive as Live
+
+        class SessionModel(MappedCache, Live):
+            pass
+
+        self.model = SessionModel()
+
+    def identify(self, reference, doc, hashes, results):
+        """Inspect measured state without running feature extraction."""
+        from bank import fingerprint, sha
+        from react_response_q1_search.actions import Document
+        first = reference.name == "initial"
+        original = doc if first else Document(reference.task)
+        initial = hashes if first else {k: sha(f) for k, f in files(reference.task).items()}
+        if not first:
+            self.check_context(original, doc)
+        if doc.top == "ethmac":
+            raise InputError("Multiple clocks are unsupported.")
+        key = fingerprint(initial)
+        starts = self.model.bank["starting"]
+        if doc.top == "uart" and hasattr(self.model, "register_uart"):
+            uart = self.model.register_uart()
+            if key == uart["key"]:
+                register_uart(self.model, key, doc.root if first else None)
+        if key not in starts:
+            try:
+                starts[key] = match_start(starts, initial, original.mk_path, fingerprint)
+            except InputError:
+                pass  # The exact task may postdate the frozen reference bank.
+        if key in starts and starts[key]["top"] != doc.top:
+            raise InputError("Reference design mismatch.")
+
+        def rtl(items):
+            return {k: h for k, h in items.items() if k.startswith("src/")}
+
+        changed = rtl(hashes) != rtl(initial)
+        if changed:
+            check_changed_finish(doc, results)
+        return key, changed
+
+    @contextmanager
+    def prepare(self, reference, doc, hashes, key, changed):
+        """Bind the frozen predictor to this measured state for one request."""
+        from bank import fingerprint, source
+        src = fingerprint(source(dict(hashes=hashes)))
+        bank = self.model.bank["generic"]
+        old = bank.get(src)
+        dynamic = changed or key not in self.model.bank["starting"] or old is None
+        if dynamic:
+            try:
+                if changed and self.private is None:
+                    self.private = tempfile.TemporaryDirectory(prefix="ppa_session_features_")
+                cache = Path(self.private.name) if changed else self.cache
+                fresh = generic_features(doc, hashes, cache)
+                if reference.name == "initial":
+                    initial_netlist(doc, reference.task, key, self.cache)
+            except InputError:
+                raise
+            except (OSError, ValueError, KeyError, AssertionError, TypeError, IndexError,
+                    subprocess.SubprocessError) as exc:
+                raise InputError("Reference features unavailable or incompatible with the pinned tools.") from exc
+            bank[src] = fresh
+        try:
+            yield
+        finally:
+            if dynamic:
+                if old is None:
+                    del bank[src]
+                else:
+                    bank[src] = old
 
     def predict(self, reference, candidates, targets):
-        from bank import fingerprint, sha
+        from bank import sha
         from react_response_q1_search.actions import Document, candidate, domain_prompt
         from react_response_q1_search.features import measured
         from react_response_q1_search.frozen import write
         with tempfile.TemporaryDirectory(prefix="predict_ppa_") as tmp:
             base = Path(tmp)
-            snapshot(reference, base)
+            results = snapshot(reference, base)
             try:
                 doc = Document(base)
                 ppa = measured(base)
@@ -122,18 +232,7 @@ class Predictor:
                 raise InputError("Unsupported configuration, SDC or incomplete measurement.") from exc
             first = reference.name == "initial"
             hashes = {k: sha(f) for k, f in files(base).items()}
-            initial_doc = doc if first else Document(reference.task)
-            initial = hashes if first else {k: sha(f) for k, f in files(reference.task).items()}
-            if not first:
-                self.check_context(initial_doc, doc, initial, hashes)
-            initial_key = fingerprint(initial)
-            if initial_doc.top == "uart":
-                register_uart(self.model, initial_key, base if first else None)
-            starts = self.model.bank["starting"]
-            if initial_key not in starts:
-                starts[initial_key] = match_start(starts, initial, initial_doc.mk_path, fingerprint)
-            if starts[initial_key]["top"] != doc.top:
-                raise InputError("Reference design mismatch.")
+            key, changed = self.identify(reference, doc, hashes, results)
             if not candidates:
                 return dict(reference_ppa=ppa, state=doc.state, supported=domain_prompt())
             states = []
@@ -143,10 +242,15 @@ class Predictor:
                 except (ValueError, AssertionError, TypeError, KeyError, OverflowError) as exc:
                     raise InputError(f"Invalid or unchanged candidate {i}. "
                                      "Use an empty candidates array to inspect supported edits.") from exc
-            hashes.update({k: sha(base / k) for k in REPORTS + ([] if first else [NETLIST])})
-            write(base / "reference.json", dict(state=doc.state, ppa=ppa, hashes=hashes,
-                  origin="benchmark_initial_reports" if first else "explicit_successful_finish"))
-            answer = self.model.response(base, states, targets, arm="risk")
+            with self.prepare(reference, doc, hashes, key, changed):
+                origin = "benchmark_initial_reports" if first else "explicit_successful_finish"
+                if (base / NETLIST).exists():
+                    hashes[NETLIST] = sha(base / NETLIST)
+                    if first:
+                        origin = "rebuilt_initial_netlist"
+                hashes.update({k: sha(base / k) for k in REPORTS})
+                write(base / "reference.json", dict(state=doc.state, ppa=ppa, hashes=hashes, origin=origin))
+                answer = self.model.response(base, states, targets, arm="risk")
             return dict(reference_ppa=ppa, units={"power": "W", "delay": "ps", "area": "um^2"},
                         predictions=[dict(index=i, **v["ppa"],
                             failure_probability=v["estimated_flow_failure_probability"],
@@ -154,13 +258,11 @@ class Predictor:
                             for i, v in enumerate(answer["predictions"])])
 
     @staticmethod
-    def check_context(original, current, initial, hashes):
-        src = {k: p for k, p in initial.items() if k.startswith("src/")}
-        if src != {k: h for k, h in hashes.items() if k.startswith("src/")}:
-            raise InputError("Cannot predict RTL changes.")
-
+    def check_context(original, current):
         def fixed(doc):
-            return {k: v[1] for k, v in doc.assignments.items() if k not in doc.state["config"]}
+            # Thread count is a run setting. It never changes the elaboration inputs.
+            return {k: v[1] for k, v in doc.assignments.items()
+                    if k not in doc.state["config"] and k != "NUM_CORES"}
         if (fixed(original) != fixed(current) or original.clock != current.clock
                 or original.static_sdc != current.static_sdc):
             raise InputError("Unsupported changes to fixed design settings or constraints.")

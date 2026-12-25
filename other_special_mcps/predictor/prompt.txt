@@ -9,7 +9,7 @@ WORK_HOME directory name as the reference before making further edits.
 
 Compare predicted power, effective period and die area against every target.
 Use any estimated failure or closure probabilities as uncertain guidance.
-You decide which edits to try and when to call the tool again. If you change
-the RTL or the tool cannot model a change, rely on engineering judgment and
-actual flow results. Verify the final design with a complete finish run.
+You decide which edits to try and when to call the tool again. An RTL edit
+requires a successful finish before it can serve as the reference for further
+configuration or timing edits. Verify the final design with a complete finish run.
 Report measured results separately from predictions.
